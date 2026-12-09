@@ -22,17 +22,17 @@ It is not a single-screen controller. Multiple banking operations and supporting
 | Scope | Shared loan business operations and supporting services |
 | Source of truth | Supplied Package Specification and Package Body |
 | Audience | GNI Software developers, reviewers, and customer technical teams |
-| Documentation status | Deep documentation in progress — public inventory reconciled to supplied specification; detailed review and runtime validation pending |
+| Documentation status | All 91 public declarations deeply documented; normalized signatures verified against supplied specification; runtime validation pending |
 
 ## Documentation guide
 
 | Document | Why open it |
 |---|---|
-| [Workflows](workflows.md) | Understand the package's major capabilities through high-level visual diagrams |
-| [Data Model](data-model.md) | Review important loan tables, verified access types, and method relationships |
-| [Dependencies](dependencies.md) | Find relevant packages, integration calls and configuration dependencies |
+| [Workflows](workflows.md) | Understand source-observed workflows, branching and transaction boundaries |
+| [Data Model](data-model.md) | Review the source-scanned object register across all public bodies and selected private helpers |
+| [Dependencies](dependencies.md) | Find source-observed external component members and internal service relationships |
 | [API Reference](api-reference.md) | Find public methods, exact signatures, parameters, business logic, rules and errors |
-| [Error Handling](error-handling.md) | Understand selected application validation, configuration and processing failures |
+| [Error Handling](error-handling.md) | Review all public method error summaries, plan diagnostics and transaction boundaries |
 
 ## High-level architecture
 
@@ -52,7 +52,7 @@ flowchart TD
 
 *Conceptual capability map only — not a literal order of execution or a complete call graph.*
 
-The [Workflows page](workflows.md) shows the earlier broad, cross-cutting diagrams for account creation, EOD/SOD processing and history/reversal.
+The [Workflows page](workflows.md) describes source-observed orchestration for account creation, plan generation/replacement, payment, interest, overdue/transit, accounting, history/reversal, controls, commission and closure. Scheduler-level ordering remains environment-dependent.
 
 
 ## Functional map
