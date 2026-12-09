@@ -4,44 +4,50 @@ docs_dir: docs
 nav:
   - Home: index.md
   - Modules:
-      - "System Administration": modules/system-administration.md
-      - "Customer Onboarding": modules/customer-onboarding.md
+      - "System Administration": modules/system-administration/README.md
+      - "Customer Onboarding": modules/customer-onboarding/README.md
       - "Loan Management":
-          - Module Overview: modules/loan-management.md
+          - Module Overview: modules/loan-management/README.md
           - LOAN_API:
-              - Overview: loan-api.md
-              - API Reference: api.md
-              - Workflows: workflows.md
-              - Data Model: data-model.md
-              - Dependencies: dependencies.md
-              - Error Handling: error-handling.md
+              - Overview: modules/loan-management/loan-api/README.md
+              - API Reference: modules/loan-management/loan-api/api-reference.md
+              - Workflows: modules/loan-management/loan-api/workflows.md
+              - Data Model: modules/loan-management/loan-api/data-model.md
+              - Dependencies: modules/loan-management/loan-api/dependencies.md
+              - Error Handling: modules/loan-management/loan-api/error-handling.md
           - LOAN_TRANCHE_API:
-              - Overview: loan-tranche-api.md
-              - API Reference: loan-tranche-api-reference.md
-              - Workflows: loan-tranche-workflows.md
-              - Data Model: loan-tranche-data-model.md
-              - Dependencies: loan-tranche-dependencies.md
-              - Error Handling: loan-tranche-error-handling.md
+              - Overview: modules/loan-management/loan-tranche-api/README.md
+              - API Reference: modules/loan-management/loan-tranche-api/api-reference.md
+              - Workflows: modules/loan-management/loan-tranche-api/workflows.md
+              - Data Model: modules/loan-management/loan-tranche-api/data-model.md
+              - Dependencies: modules/loan-management/loan-tranche-api/dependencies.md
+              - Error Handling: modules/loan-management/loan-tranche-api/error-handling.md
           - LOAN_CATEGORY_API:
-              - Overview: loan-category-api.md
-              - API Reference: loan-category-api-reference.md
-              - Workflows: loan-category-workflows.md
-              - Data Model: loan-category-data-model.md
-              - Dependencies: loan-category-dependencies.md
-              - Error Handling: loan-category-error-handling.md
-      - "Anti-Money Laundering (AML)": modules/anti-money-laundering.md
-      - "Credit Scoring": modules/credit-scoring.md
-      - "Fraud Detection & Prevention": modules/fraud-detection-prevention.md
-      - "Accounting & General Ledger": modules/accounting-general-ledger.md
-      - "Non-Performing Loans (NPL)": modules/non-performing-loans.md
-      - "Enterprise Resource Planning (ERP)": modules/enterprise-resource-planning.md
-      - "Payment Hub": modules/payment-hub.md
-      - "Treasury Management": modules/treasury-management.md
-      - "Fixed Assets Management": modules/fixed-assets-management.md
-      - "Securities Management": modules/securities-management.md
-      - "End-of-Day & Start-of-Day Processing": modules/eod-sod-processing.md
+              - Overview: modules/loan-management/loan-category-api/README.md
+              - API Reference: modules/loan-management/loan-category-api/api-reference.md
+              - Workflows: modules/loan-management/loan-category-api/workflows.md
+              - Data Model: modules/loan-management/loan-category-api/data-model.md
+              - Dependencies: modules/loan-management/loan-category-api/dependencies.md
+              - Error Handling: modules/loan-management/loan-category-api/error-handling.md
+      - "Anti-Money Laundering (AML)": modules/anti-money-laundering/README.md
+      - "Credit Scoring": modules/credit-scoring/README.md
+      - "Fraud Detection & Prevention": modules/fraud-detection-prevention/README.md
+      - "Accounting & General Ledger": modules/accounting-general-ledger/README.md
+      - "Non-Performing Loans (NPL)": modules/non-performing-loans/README.md
+      - "Enterprise Resource Planning (ERP)": modules/enterprise-resource-planning/README.md
+      - "Payment Hub": modules/payment-hub/README.md
+      - "Treasury Management": modules/treasury-management/README.md
+      - "Fixed Assets Management": modules/fixed-assets-management/README.md
+      - "Securities Management": modules/securities-management/README.md
+      - "End-of-Day & Start-of-Day Processing": modules/eod-sod-processing/README.md
 theme:
   name: material
 markdown_extensions:
   - tables
-  - pymdownx.superfences
+  - toc:
+      permalink: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
