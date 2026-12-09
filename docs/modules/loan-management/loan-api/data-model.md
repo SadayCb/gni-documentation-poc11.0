@@ -4,7 +4,7 @@
 
 ## Purpose and provenance
 
-This document covers the database objects identified across **all 89 public API entries** in the source-derived [API Reference](api-reference.md), rather than only selected examples. The register reports method-level static SQL associations extracted during documentation generation. It is an **access and impact map**, not the target database's authoritative schema definition.
+This document covers the database objects identified across **89 public API entries in the previous documentation baseline** of the source-derived [API Reference](api-reference.md), rather than only selected examples. The register reports method-level static SQL associations extracted during documentation generation. It is an **access and impact map**, not the target database's authoritative schema definition.
 
 **Important:** `READ` indicates observed SELECT-style access. `WRITE` is a conservative umbrella label where the extraction does not reliably distinguish INSERT, UPDATE or DELETE. The columns below must not be used to assert exact DML semantics without inspecting the linked source method. Private routines, external packages, views, triggers, synonyms and dynamic SQL may add further effects.
 
@@ -12,7 +12,9 @@ This document covers the database objects identified across **all 89 public API 
 
 | Measure | Static documentation result |
 |---|---:|
-| Public method entries assessed | 89 |
+| Public method entries assessed in previous baseline | 89 |
+| Current public API declarations | 91 |
+| Register reconciliation | Pending full source audit; newly documented methods not yet included in totals |
 | Named database objects mapped to public methods | 46 |
 | Functional object groups | 7 |
 | Physical key and foreign-key constraints | Not verified — schema DDL required |
