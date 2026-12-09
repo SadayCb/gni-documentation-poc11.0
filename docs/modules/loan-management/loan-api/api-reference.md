@@ -939,8 +939,35 @@ procedure do_loan_collateral_out(p_doc_no in varchar2);
 
 **Description**
 
-Releases or processes guarantee obligations associated with a selected branch, customer or loan account. The procedure uses facility information and account balances to identify the eligible guarantee relationships, then delegates the necessary guarantee and transaction operations to supporting banking modules. The optional input parameters determine the scope of loans considered.
+Initiates the KRD2220 guarantee closure/release operation for eligible matured guarantee facilities. It selects by facility identity and delegates actual closure accounting to the guarantee-operation API.
 
+##### 1. Eligible facilities
+
+Join KRD_TESIS and KRD_TEKLIF_DETAY by SENED_NO. Require an active contract (KDATE IS NULL), NVL(LCLG_LOCAL_INTERNATIONAL,0) in (1,2), facility product code matching '7%', and VADE_TAR on or before GLBL.GETSYSDATE. Apply optional branch, customer and main-account filters using column = NVL(input,column). NULL inputs do not restrict the corresponding non-NULL column values.
+
+##### 2. Balance-dependent eligibility
+
+Refresh absolute principal and interest account balances with GLBL_BAKIYE.REAL_BALANCE.
+
+| Principal balance | Interest balance | Execute closure request? |
+|---|---|---|
+| Nonzero | Any | Yes |
+| Zero | Zero | Yes |
+| Zero | Nonzero | No |
+
+The explicit condition is principal != 0 OR (principal = 0 AND interest = 0). It is not a requirement that both balances be zero. NULL comparisons follow PL/SQL conditional logic.
+
+##### 3. Prepare guarantee operation
+
+Allocate a transaction FID and call APEX_KRD2220_0_API_P.INS_KRD2220_0. Pass the facility branch/customer/main account, product and currency, principal balance (NVL to zero), option code 2, contract number as CIK_MEKTUP, logical date, original facility and maturity dates, interest rate, state I, commission-plan flag and remaining commission amount NVL(KR_KOM_GELIR,0) minus NVL(KR_KOM_GELIR_ODE,0). Current balance parameter is zero; explicit payment-account and block-amount parameters are NULL.
+
+Call TRN_BROKER.STARTTX followed by KRD2220_0_API.JUSTDOIT using the same FID. The supplied procedure does not directly update the loan closure date, guarantee records or journal entries.
+
+##### 4. Error and transaction scope
+
+The per-facility WHEN OTHERS calls R with branch/customer/account and SQLERRM. No explicit COMMIT or ROLLBACK is present. Actual guarantee closure and transaction handling are delegated to KRD2220. Compare [do_non_cash_loan_close](#do-non-cash-loan-close), which uses different eligibility criteria and supplies payment/block information.
+
+**Source reference:** Body lines 7962–8060; Specification lines 445–447.
 
 **Signature**
 
@@ -954,13 +981,13 @@ Procedure do_guarantee_out(p_branch_id   In Number Default Null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_id` | IN | Supplied `p_branch_id` input (Number) |
-| `p_customer_no` | IN | Customer identifier |
-| `p_loan_acc` | IN | Supplied `p_loan_acc` input (Number) |
+| `p_branch_id` | IN | Optional branch filter |
+| `p_customer_no` | IN | Optional customer filter |
+| `p_loan_acc` | IN | Optional facility principal subaccount filter |
 
-**Dependencies:** `GLBL_BAKIYE`, `APEX_KRD2220_0_API_P`, `TRN_BROKER`, `KRD2220_0_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TESIS, KRD_TEKLIF_DETAY, GLBL_BAKIYE, TRN_BROKER, APEX_KRD2220_0_API_P, KRD2220_0_API. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Per-facility exceptions invoke R with account identity and SQLERRM. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -973,8 +1000,44 @@ Procedure do_guarantee_out(p_branch_id   In Number Default Null,
 
 **Description**
 
-Coordinates loan closure together with collateral-release processing. It reads the related loan portfolio, automatic-close records and limit-change history, then updates loan status and relevant closure records. The procedure combines financial account closure with collateral-related handling, so its effects extend beyond a simple status flag update.
+Performs automatic loan-account closure and matured credit-line limit correction for one document. Despite the public method name, the collateral-release calls are commented out in the supplied body; active collateral release is not performed by this procedure.
 
+##### 1. Portfolio and closure eligibility
+
+Read LOAN_PORTFOLIO_LITE for the exact requested document. Require ACC_CLOSED_DATE to be NULL or equal to the logical date; exclude documents already present in LOAN_EOD_AUTO_CLOSE for that date. For OV and KK loans, additionally exclude any matching pending limit-change history (GNI_STATUS = WAIT_PC and STATE = I).
+
+Calculate LOAN_AMOUNT as the sum of absolute amounts for ordinary principal/interest, overdue principal/interest, calculated overdue interest, penalties, partner principal, TOP accounts, frozen interest, corresponding NPL categories and fund principal/interest. The expression does not NVL individual components. A NULL component can make the sum NULL. It is not a universal sum of every linked account type.
+
+Select a candidate when either ABS(LOAN_AMOUNT) + ABS(LIM_AMOUNT) = 0, or LOAN_TYPE = KX, END_DATE <= logical date and ABS(LIM_AMOUNT) > 0. The matured KX branch can qualify even with remaining loan debt.
+
+##### 2. Limit correction for KX
+
+For a selected KX loan with nonzero absolute limit, obtain a FID, build a journal pair and call DO_JOURNAL_ENTRY with POST (default EOD flag) and hardcoded caller 9186.
+
+| Side | Account | Amount |
+|---|---|---|
+| Debit | COUNTER_FOR_ACTIVE_ACC from GLBL_HESAP.GET_ACCOUNT_PR; subaccount 9000 + currency ID | ABS(LIM_AMOUNT) |
+| Credit | Loan customer and limit subaccount | ABS(LIM_AMOUNT) |
+
+Both sides use the loan branch and description CLOSE LIMIT. Create I-mode LIMIT_CORRECTION history using the logical date and FID. Increase KRD_TEKLIF_DETAY.GERI_ALINAN_TUTAR by the original signed LIM_AMOUNT (not its absolute value). The inner limit exception handler invokes R with Lim context.
+
+##### 3. Close the loan when debt is zero
+
+Only if the original selected LOAN_AMOUNT equals zero, proceed to closure. When ACC_CLOSED_DATE is NULL, call CHANGE_ACCOUNT_STATUS(document,'C'), set KRD_TEKLIF_DETAY.KDATE and KRD_FON_VERILME.CLOSE_DATE to the logical date, then create a new EOD transaction registered with the LOAN_CLOSE caller, branch 801 and description Loan close. Set the transaction state CLOSED and create I-mode AUTO_CLOSE history.
+
+If the account was already closed on the logical date, skip those account/contract/history steps. In either zero-debt case insert LOAN_EOD_AUTO_CLOSE with date, document, branch, customer and main account.
+
+Illustration: a matured KX with limit 500 and zero selected debt enters both the limit correction and closure paths. A matured KX with limit 500 and remaining selected debt 100 enters only the limit correction path. The procedure does not recompute the cursor's LOAN_AMOUNT after posting.
+
+##### 4. Collateral-release scope
+
+The call to DO_LOAN_COLLATERAL_OUT and the update of KRD_SCOR_TEMINAT_ALAKA_C.CLOSED_DATE are both inside a block comment. They are not active. The separate [do_loan_collateral_out](#do-loan-collateral-out) method documents that workflow. Do not infer automatic collateral release from this procedure's name.
+
+##### 5. Transactions and errors
+
+Commit after each selected cursor iteration. The outer per-row exception handler invokes R with account identity and SQLERRM; no explicit ROLLBACK appears. If R raises, execution does not reach that iteration's commit; otherwise the code can reach it. Actual account closure and journal behavior are delegated.
+
+**Source reference:** Body lines 8206–8370; Specification line 449.
 
 **Signature**
 
@@ -986,11 +1049,11 @@ procedure do_Loan_Close_With_Collateral_Out(p_doc_no in varchar2);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
+| `p_doc_no` | IN | Required exact loan document number; NULL is not a batch wildcard |
 
-**Dependencies:** `GLBL_EOD`, `GLBL_HESAP`, `TRN_BROKER` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PORTFOLIO_LITE, LOAN_EOD_AUTO_CLOSE, LOAN_TRANCHE_LIMIT_CHANGES_HISTORY, KRD_TEKLIF_DETAY, KRD_FON_VERILME, GLBL_EOD, GLBL_HESAP, TRN_BROKER; [do_journal_entry](#do-journal-entry), [create_loan_history](#create-loan-history), [change_account_status](#change-account-status). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Limit and per-loan exceptions invoke R; no explicit rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1003,8 +1066,31 @@ procedure do_Loan_Close_With_Collateral_Out(p_doc_no in varchar2);
 
 **Description**
 
-Processes closure of a non-cash loan using the specified loan document and processing date. It retrieves the related facility and account balances and delegates accounting or guarantee-related closure steps to the corresponding banking services. The procedure operates on the matched contract rather than performing a general batch closure.
+Initiates closure of matured non-cash loan facilities (KREDIT_KHAT = QN) through the KRD2220 operation workflow. It does not require the principal balance to be zero before preparing the operation.
 
+##### 1. Select eligible facilities
+
+Join KRD_TESIS and KRD_TEKLIF_DETAY by SENED_NO. Require KDATE IS NULL, credit-line type QN, facility maturity VADE_TAR <= P_DATE and document matching NVL(P_DOC_NO,SENED_NO). Although P_DOC_NO has no default, explicitly passing NULL broadens the selection.
+
+Exclude a facility when any linked CS_ACCOUNT record, joined to LOAN_ACC_TYPES_PR, belongs to account group INT, INT_TRS, OVD_INT or PEN and has a nonzero signed net balance including daily movements. This is an account-by-account existence check, not a net sum across interest accounts. No explicit closed-account filter is applied in this subquery. Other account groups are not part of this exclusion.
+
+##### 2. Resolve principal and blocked amount
+
+Read the absolute current principal balance via GLBL_BAKIYE.REAL_BALANCE. If facility BLOK_HESAP_NO is non-NULL, take BLOCKED_AMOUNT from the contract; otherwise use zero. NVL is applied to both amounts when preparing the operation. No actual block balance is queried here.
+
+Example: a matured QN facility with principal balance 1,000, no nonzero interest-group balances and a configured blocked amount of 300 can be passed to KRD2220 with amount 1,000 and block amount 300. A nonzero PEN account excludes it. These are illustrative selection outcomes, not confirmation of actual closure.
+
+##### 3. Prepare and execute closure
+
+Allocate a FID and call APEX_KRD2220_0_API_P.INS_KRD2220_0 with option code 2, state I, principal amount, facility account/customer/branch, contract number, product, currency, original facility and maturity dates and interest rate. Pass remaining commission as NVL(KR_KOM_GELIR,0) minus NVL(KR_KOM_GELIR_ODE,0), the commission-plan flag, payment branch/subaccount from ODENIS fields and facility customer number as payment customer. Pass the calculated block amount and set the new maturity and new rate to the existing facility maturity and contract interest rate.
+
+Then call TRN_BROKER.STARTTX and KRD2220_0_API.JUSTDOIT with that FID. P_DATE is used for operation dating and selection; the balance helper is called without a historical-date argument.
+
+##### 4. Compare guarantee closure and transaction effects
+
+Unlike DO_GUARANTEE_OUT, this method uses QN and the absence of nonzero interest-group balances rather than local/international guarantee classification and the two scalar balance condition. It supplies payment-account and block details. It contains no explicit direct closure DML, COMMIT or ROLLBACK. Per-facility exceptions invoke R with account identity and SQLERRM. The KRD2220 package determines posting, block treatment and final closure.
+
+**Source reference:** Body lines 8372–8487; Specification lines 451–452.
 
 **Signature**
 
@@ -1017,12 +1103,12 @@ Procedure do_non_cash_loan_close(p_doc_no in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_Date` | IN | Effective/processing date |
+| `p_doc_no` | IN | Document filter; explicitly passing NULL allows all otherwise eligible QN facilities |
+| `p_Date` | IN | Maturity cutoff and transaction date; defaults to logical business date |
 
-**Dependencies:** `GLBL_BAKIYE`, `APEX_KRD2220_0_API_P`, `TRN_BROKER`, `KRD2220_0_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TESIS, KRD_TEKLIF_DETAY, CS_ACCOUNT, LOAN_ACC_TYPES_PR, GLBL_BAKIYE, TRN_BROKER, APEX_KRD2220_0_API_P, KRD2220_0_API; [do_guarantee_out](#do-guarantee-out). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Per-facility exceptions invoke R with branch/customer/account and SQLERRM. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -3463,7 +3549,7 @@ Unlike a simple interest calculation based on a fixed principal and interest rat
 
 ##### 1. Loan Selection and Eligibility
 
-The calculation process begins by calling `prepare_loans_for_int_calc`, which prepares loans for the requested processing date and EOD/SOD phase.
+The calculation process begins by calling the private `prepare_loans_for_int_calc`. Its active implementation deletes and rebuilds `LOAN_INT_CALC_STOP_FOR_GRACE` for the requested document/branch scope. It selects active loans with non-NULL interest grace periods and `CALC_INT_IN_GRACE = 'N'`, grouping interest-plan rows by document and date, and creates INT suspension intervals from the prior plan date (default P_DATE) through the current plan date minus one day when the grouped grace flag is Y. The payment-date-list preparation block is commented out. The caller commits immediately after this preparation, before the per-loan transaction loop.
 
 After this preparation step, the procedure retrieves eligible loan contracts from `KRD_TEKLIF_DETAY` and their corresponding product configurations from `PKRD_TURKOD_PR`.
 
@@ -3472,16 +3558,16 @@ A loan is selected for calculation only when the following conditions are satisf
 - The loan is active and has not been closed (`KDATE IS NULL`).
 - The loan is not configured for tranche-based processing (`WITH_TRANCHE_INFO_YN = 'N'`).
 - The product code is not `50001`, which is explicitly excluded from this calculation process.
-- At least one of the contractual interest rate or penalty rate is nonzero.
+- The sum `NVL(FAIZ_ORAN,0) + NVL(GEC_F_ORAN,0)` is nonzero. This is a sum test, rather than two independent nonzero tests.
 - Interest calculation (`IS_INT_CALC`) or penalty calculation (`IS_PEN_CALC`) is enabled.
 - The loan's `LAST_CALC_ACCESS_DATE` is earlier than the requested processing date.
-- The loan belongs to the specified branch range.
+- The loan belongs to the inclusive specified branch range. The public upper-bound default is 999999999, but an explicitly NULL upper bound becomes 999999 in the cursor; a NULL lower bound becomes zero.
 - If `p_doc_no` is provided, the loan document number matches the supplied value.
 - The loan does not have an applicable exclusion record in `EOD_PROGRAMS_EXCEPTION` for the `LI` operation.
 
 For calculation-date selection, a missing `LAST_INT_CALC_DATE` or `LAST_CALC_ACCESS_DATE` is initially treated as the day preceding the processing date.
 
-Before starting the calculation, the procedure validates several important configuration parameters, including the existence of the loan product, valid interest and penalty calculation flags, supported non-working-day settings, and valid penalty limits.
+Before starting the calculation, the procedure validates several important configuration parameters, including the existence of the loan product, non-NULL interest and penalty calculation flags, non-working-day settings 1 or 2 (default 1), and a configured maximum penalty amount that is not exactly zero.
 
 The current implementation also rejects loans configured with `IS_GRACE_APPLIED_IN_TRS_ACC = 'N'` or `PLAN_INT_POSTING_TYPE = 'ON_DUE_DAY'`.
 
@@ -3493,7 +3579,7 @@ The procedure determines the applicable calculation dates using `LOAN_API.GET_IN
 
 The function receives the loan's last calculation-access date, the EOD/SOD processing mode, and the global `INT_CALC_AT` configuration.
 
-The returned collection of dates is processed sequentially for each eligible account.
+The returned collection of dates is processed sequentially for each eligible account. The date helper uses GLBL.GETSYSDATE internally, whereas this procedure uses P_DATE for its selection and several other calculations. Callers should not assume arbitrary historical P_DATE values replace the logical date throughout the workflow. See [get_interest_calc_dates](#get-interest-calc-dates) and [get_interest_calc_info](#get-interest-calc-info).
 
 The procedure also determines the previous and next working days using `GLBL_TARIH`. These dates are particularly important when processing weekends, public holidays, and other non-working periods.
 
@@ -3525,7 +3611,7 @@ For regular interest calculations, the corresponding source account balance is u
 
 For penalty calculations, the balance is processed through `LOAN_API.GET_AMOUNT_FOR_PEN_CALC`.
 
-This function receives the overdue balance and additional parameters controlling whether interest amounts are included in the penalty basis, whether collection amounts are excluded, the minimum overdue principal threshold, and the loan maturity date.
+This function receives the overdue balance and additional parameters controlling whether interest amounts are included in the penalty basis, whether eligible committed guarantee amounts are excluded, the minimum overdue principal threshold, and the loan maturity date.
 
 Consequently, the amount used for penalty calculation may differ from the original overdue account balance.
 
@@ -3541,7 +3627,7 @@ For standard interest calculations (`INT`), the procedure initially uses the con
 
 For penalty calculations (`PEN`), the contractual penalty rate stored in `KRD_TEKLIF_DETAY.GEC_F_ORAN` is used.
 
-These initial rates are applied when `INT_CALC_METHOD = 'BY_RATIO'` and the corresponding interest or penalty calculation flag is enabled.
+These initial rates are applied when `INT_CALC_METHOD = 'BY_RATIO'` and the corresponding interest or penalty calculation flag is enabled. The active source tests INT_CALC_METHOD for both rate types, although PEN_CALC_METHOD is also fetched into the loan record. This is the implemented predicate.
 
 Otherwise, the initial rate is zero.
 
@@ -3616,7 +3702,7 @@ It retrieves outstanding scheduled principal and interest amounts using the diff
 
 The calculation considers only open payment-plan records and applies date conditions to identify the relevant scheduled obligations.
 
-Outstanding principal amounts matching the applicable calculation date are deducted from the working calculation balance.
+The principal condition is `GREATEST(plan_date, TRUNC(processing_date,'MM')) = calculation_date`. Outstanding principal matching this condition is deducted from the working calculation balance. The interest plan rows used for the difference operation have PLAN_DATE = calculation_date + 1.
 
 The adjusted balance is subsequently used to calculate the daily interest amount.
 
@@ -3681,7 +3767,7 @@ The procedure supplies the original calculated amount, processing date, loan doc
 
 The adjusted accrual is returned through the `OUT` parameter `P_CALC_AMOUNT`. The original amount is passed separately as an `IN` parameter; see [loan_int_diff_operation](#loan-int-diff-operation) for residual settlement and plan-correction rules.
 
-The accompanying code comment identifies this step as handling truncated amounts.
+The accompanying code comment identifies this step as handling truncated amounts. The call is in INS mode with P_TX_FID = 0; the journal transaction FID is generated later if accumulated entries exist. The returned daily amount is also added to the working accrual-account balance for subsequent calculations.
 
 The exact precision, rounding, and difference-management rules are implemented in the supporting function.
 
@@ -3767,13 +3853,13 @@ After the calculation and accounting operations, the procedure calls `GAIA.LOAN_
 
 The control date depends on the processing mode.
 
-For SOD processing, the requested processing date is supplied.
+For the exact input P_EOD_SOD = 'S', the requested processing date is supplied. The CASE uses the original parameter, whereas the calculation-date helper receives its uppercased local value.
 
 For EOD processing, the control date is the earlier of the next working day and the first calendar day of the following month.
 
 This step connects the interest calculation process with the loan payment-plan control mechanism.
 
-The exact validation or modification operations performed by `DO_PLAN_CONTROL` are defined in that supporting procedure.
+The supporting [do_plan_control](#do-plan-control) checks exemptions and raises a returned plan diagnostic; it does not itself modify a plan.
 
 ##### 12. Error Handling and Transaction Control
 
@@ -3785,7 +3871,7 @@ If an error occurs during calculation or posting, the exception handler executes
 
 The error record includes the transaction identifier, business date, operation type, branch parameter, loan document number, and Oracle error message.
 
-The exception is handled inside the loan-processing loop, allowing the procedure to continue processing subsequent eligible contracts.
+The exception is handled inside the loan-processing loop, allowing further processing if the error logger returns normally. Earlier committed preparation and successful contracts survive a later rollback. The local transaction FID is not reset at the start of each loan, so failures before new FID allocation may be logged with NULL or a previous FID.
 
 Successful loan processing is followed by a commit.
 
@@ -3816,6 +3902,8 @@ The overall calculation process follows these stages:
 
 **Important:** The procedure coordinates multiple supporting loan API operations. Its financial accuracy depends not only on the logic implemented directly in `do_int_calculation`, but also on the behavior of the date-calculation, balance-selection, interest-difference, accounting-posting, and payment-plan control functions it invokes.
 
+**Source reference:** Body lines 7275–7960; private preparation lines 1275–1349; Specification lines 422–426.
+
 **Signature**
 
 ```sql
@@ -3830,13 +3918,13 @@ procedure do_int_calculation(p_min_id  number default 0,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Supplied `p_min_id` input (number) |
-| `p_max_id` | IN | Supplied `p_max_id` input (number) |
+| `p_min_id` | IN | Inclusive lower branch bound; NULL becomes zero; used by batch error utilities |
+| `p_max_id` | IN | Inclusive upper branch bound; explicit NULL becomes 999999 in selection |
 | `p_doc_no` | IN | Loan document identifier |
-| `p_eod_sod` | IN | EOD/SOD processing selector |
+| `p_eod_sod` | IN | E/S processing phase; normalized for date generation, original value used in some branches |
 | `p_date` | IN | Effective/processing date |
 
-**Dependencies:** `GLBL_TARIH`, `PR`, `GNI_UTILITY`, `LA`, `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL_TARIH, GLBL_FAIZ, GNI_UTILITY, TRN_BROKER, LOAN_REPORT_API, KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, CS_ACCOUNT, LOAN_INT_CALC_PARAMETERS, LOAN_FLOW_RATIO_INFO, LOAN_STOP_RATIO_INFO, LOAN_INT_CALC_STOP_FOR_GRACE, LOAN_PAYMENT_PLAN; [loan_int_diff_operation](#loan-int-diff-operation), [get_amount_for_pen_calc](#get-amount-for-pen-calc-1), [do_journal_entry](#do-journal-entry). See [Dependency register](dependencies.md).
 
 **Errors:** [Verified business/error conditions](error-handling.md).
 
@@ -3851,8 +3939,45 @@ procedure do_int_calculation(p_min_id  number default 0,
 
 **Description**
 
-Processes recognition of loan commissions for the selected contract or eligible set of loans. It uses the supplied date and related commission scheduling information to determine the amounts due for recognition. This batch operation is restricted to the last day of the month, reflecting its month-end accounting purpose.
+Recognizes scheduled loan commission as income at month-end. It first reconciles commission schedules against account balances, stages recognition candidates, requests accounting postings and updates the commission schedule.
 
+##### 1. Processing date and reconciliation
+
+Resolve the transaction caller for COM_RECOGNITION during local initialization. Require PDATE = GLBL_TARIH.AYSONU(PDATE). The configured calendar helper determines the applicable month-end date; it is not necessarily Oracle LAST_DAY.
+
+For active contracts (KDATE IS NULL) with KR_KOM_PLAN_EH = Y, apply the optional P_DOC_NO filter and compare the sum of TAKSIT_TUTAR for commission schedule rows whose ANAPARA_FAIZ = A against GLBL_BAKIYE.ACCOUNT_BALANCE of the commission account. This reconciliation sums original installment amounts without deducting ODENEN_TUTAR or filtering DURUM or due date. An unequal comparison invokes R with branch, customer and main account.
+
+##### 2. Stage commission amounts
+
+INSERT into KRD_KOM_EOD from KRD_TESIS joined to the main CS_ACCOUNT and GL_SEGMENT_DEFINE_VWN. Require the commission-plan flag Y. Calculate KOM_ODENILMELI as the sum of NVL(TAKSIT_TUTAR,0) minus NVL(ODENEN_TUTAR,0) for the same document, VADE <= PDATE, ANAPARA_FAIZ = A and DURUM = A. Default an empty sum to zero. Stage only when both the resulting due amount and commission-account balance are nonzero. Determine KOM_GEL_HES and KOM_OHD_HES via KRD_EOD.GET_GL_URUN_HESAP using the main account's BANK_ACCOUNT.
+
+The INSERT has neither the P_DOC_NO filter nor the active-contract KDATE filter used by the initial reconciliation. It does not explicitly clear or deduplicate existing staging records. Thus the optional document is not an end-to-end restriction on this method.
+
+##### 3. Accounting recognition
+
+For every KRD_KOM_EOD row for PDATE with NULL STATUS, allocate a transaction FID and call KRD_EOD.M_FIS_KES:
+
+| Field | Value |
+|---|---|
+| Debit | Loan branch, customer, commission subaccount |
+| Credit | Same branch, KOM_GEL_HES, currency ID + 9000 |
+| Amount | KOM_ODENILMELI |
+| Segment parameters | Product, period and customer type explicitly NULL |
+| Description | KREDIT KOMISSIYASININ TANINMASI |
+| Operation branch | 801 |
+| Transaction date | PDATE |
+
+The output error number W is not explicitly tested. Update the staging TX_FID by ROWID after the call. For example, due unpaid installments of 30 and 20 result in a requested recognition amount of 50, assuming the selection criteria are satisfied.
+
+##### 4. Schedule adjustment and completion
+
+In a second loop over the same date's NULL-status records, reject a negative due amount through R. This check occurs after the journal loop. Call DO_COM_SCHEDULE_ALLIGNMENT with document, option T, due amount and plan type A. Mark all still-NULL staging rows for the same date and document as OK, not only the currently fetched ROWID. Multiple pending records for the same document can therefore affect repeated processing; no uniqueness rule is established by this body.
+
+##### 5. Transaction scope and limitations
+
+The routine directly inserts/updates staging data, and delegates posting and schedule updates. It has no explicit COMMIT, ROLLBACK or local exception handler. There is no direct CREATE_LOAN_HISTORY call. Whether posting commits or raises on errors is determined by KRD_EOD.M_FIS_KES, which is outside this source. A repeat run is not established to be idempotent.
+
+**Source reference:** Body lines 8062–8204; Specification lines 442–443.
 
 **Signature**
 
@@ -3865,12 +3990,12 @@ Procedure do_commission_recognition(p_doc_no varchar2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `Pdate` | IN | Supplied `Pdate` input (Date) |
+| `p_doc_no` | IN | Optional document filter for initial reconciliation only; later staging/posting scope is broader |
+| `Pdate` | IN | Recognition date; must match GLBL_TARIH.AYSONU(Pdate) |
 
-**Dependencies:** `GLBL_TARIH`, `GLBL_BAKIYE`, `KRD_EOD` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OPERATION_DESC (via GET_TRN_CALLER_ID), GLBL_TARIH, GLBL_BAKIYE, KRD_EOD, KRD_KOM_EOD, KRD_KOM_PLAN_DETAY, KRD_TESIS, KRD_TEKLIF_DETAY, CS_ACCOUNT, GL_SEGMENT_DEFINE_VWN, TRN_BROKER; [do_com_schedule_allignment](#do-com-schedule-allignment). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Non-month-end date, reconciliation mismatch or negative due amount invokes R. Posting error output is not explicitly checked. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -4482,8 +4607,60 @@ function get_incorrect_days_count(p_date date) return number;
 
 **Description**
 
-Processes overdue transitions for loans matching the requested branch range, optional document number and processing date. It identifies eligible loan installments and overdue balances using repayment-plan records, overdue grace periods and product settings, excluding contracts outside the processing scope. The procedure determines the required overdue movement and updates the related accounts or loan records through the appropriate processing services.
+Transfers eligible standard-loan installments into overdue or transit accounts, updates payment-plan classifications and records the corresponding accounting operation. Candidate determination and actual movement are separate phases.
 
+##### 1. Prepare the operation queue
+
+Call the private PREPARE_LOANS_FOR_OVD_TRS twice, for MAIN and INT, with the requested date, branch range and optional document. Each invocation deletes the matching scope from LOAN_OVERDUE_TRANSIT_QUEUE and inserts newly classified candidates. COMMIT immediately after both preparations; this boundary precedes contract-level processing.
+
+The private helper reads scheduled outstanding amounts and account groups, derives product and contract grace settings, and calls [get_ovd_trs_oper_type](#get-ovd-trs-oper-type). Its ordinary branch selects open nonzero plan rows for non-tranche loans without penalty-on-interest; the penalty-on-interest branch includes eligible grace rows and groups interest with principal grace obligations where configured. The ordinary branch checks EOD_PROGRAMS_EXCEPTION with operation LO; the second branch does not contain that exclusion. Product 50001 is excluded unless a specific document is requested. Only non-NULL classified operations enter the queue.
+
+##### 2. Select transaction groups
+
+Iterate DISTINCT document, offer, operation, loan status, product and branch combinations from the queue, restricting the requested document and inclusive branch range (NULL bounds become 0 and 999999). The cursor explicitly excludes two hardcoded document identifiers; their business justification is not established by the source and the identifiers are omitted here. IS_GRACE_APPLIED_IN_TRS_ACC is set to the literal Y in this cursor.
+
+For each group, initialize the metadata workspace, delete prior batch errors for the date/operation/document, clear the journal collection, reject a missing product code and allocate a transaction FID.
+
+##### 3. Snapshot and account creation
+
+Log LOAN_PAYMENT_PLAN against the transaction FID before modifying plan rows. Count linked CS_ACCOUNT rows of type OVD_MAIN for OVERDUE or MAIN_TRS for TRANSIT. If the count is zero, call CREATE_ACCOUNT with the document, operation and FID. Account creation is configuration-driven; this check is not an exhaustive verification of every target account.
+
+##### 4. Resolve movements and accounting entries
+
+Aggregate queued amounts by operation, original account type, group, document and overdue grace days. Match LOAN_OVERDUE_MAPPING for the operation and grace-in-transit flag. Translate both configured source and target types from NORM into the current loan status via GET_ACC_TYPE_BY_STATUS. Join the resolved account types to CS_ACCOUNT and retrieve the contract number for the journal description.
+
+For each positive aggregate, debit the destination account and credit the source account for the same amount. Generate both descriptions via LOAN_REPORT_API.GET_LOAN_MESSAGE with the source/target-specific message and contract details. No journal pair is appended for a nonpositive aggregate, although the plan-update loop is still reached.
+
+##### 5. Move scheduled obligations
+
+Select matching open source installments by document, original account type, plan date on or before P_DATE and queue operation. For each source row:
+
+1. Set its PAYMENT_AMOUNT to NVL(PAID_AMOUNT,0), and IS_CLOSED to Y.
+2. Add its original outstanding amount (PAYMENT_AMOUNT minus PAID_AMOUNT) to any matching destination row of the same document/date/type.
+3. Set destination IS_CLOSED to N; assign OVERDUE_DATE for OVERDUE or TRANSIT_DATE for TRANSIT, with the other date set to NULL.
+4. If no destination row exists, insert one with that outstanding amount, PAID_AMOUNT zero, original REMAIN_AMOUNT and SCHE_UPD_TYPE, and the applicable transition date.
+
+Illustration: a source installment of 200 with 50 already paid contributes 150 to the destination plan. The old row remains as a closed installment of 50. If a destination row already has payment amount 40, its new scheduled amount is 190. These amounts illustrate the code, not a production execution.
+
+The procedure updates existing rows without a uniqueness/affected-row validation beyond checking whether the destination UPDATE affected zero rows.
+
+##### 6. Preserve grace settings and invalidate accrual access
+
+For each movement group, populate KRD_TEKLIF_DETAY.OVERDUE_GRACE_DAYS_MAIN or OVERDUE_GRACE_DAYS_INT from the queue only when the corresponding contract field is NULL and the account group belongs to the relevant principal or interest family. Existing configured values are preserved. Set LAST_CALC_ACCESS_DATE to NULL, allowing subsequent interest processing to re-evaluate access dates.
+
+##### 7. Additional transfer for calculated transit interest
+
+For OVERDUE only, separately inspect nonzero balances on TRS_CALC_INT and matching OVD_CALC_INT accounts for the document. Resolve mapping account types by status and create a debit to OVD_CALC_INT and credit to TRS_CALC_INT for the absolute net source balance, including daily movements. This supplementary cursor does not explicitly filter the mapping's operation code or grace flag. No additional schedule-row move occurs in this branch.
+
+##### 8. Posting, history and control
+
+Resolve the caller by operation, call DO_JOURNAL_ENTRY with POST and EOD flag Y, then FINALIZE_ADDTIONAL_PROCESS with document and offer. Create I-mode loan history for P_DATE with additional EOD_SOD = E. Call DO_PLAN_CONTROL with the document only (its default logical date applies, not necessarily P_DATE).
+
+##### 9. Transaction boundaries and error isolation
+
+COMMIT after each successfully processed group. The inner exception handler rolls back the current transaction and logs the error using the FID, date, operation, P_MIN_ID and document. The preparation commit and previously successful groups survive that rollback. The local FID is not reset before all early validations, so errors before its assignment can carry NULL or an earlier FID. At completion call HAS_BATCH_ERROR separately for TRANSIT and OVERDUE with the requested scope. External utility behavior is not established.
+
+**Source reference:** Body lines 6931–7273; private preparation lines 636–913; Specification lines 437–440.
 
 **Signature**
 
@@ -4498,14 +4675,14 @@ Procedure do_overdue_transit_operation(p_min_id number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Supplied `p_min_id` input (number) |
-| `p_max_id` | IN | Supplied `p_max_id` input (number) |
-| `p_doc_no` | IN | Loan document identifier |
-| `p_date` | IN | Effective/processing date |
+| `p_min_id` | IN | Inclusive lower branch filter; NULL becomes 0; also passed to batch-error utilities |
+| `p_max_id` | IN | Inclusive upper branch filter; NULL becomes 999999 |
+| `p_doc_no` | IN | Optional document restricting preparation and transaction selection |
+| `p_date` | IN | Reference date for queue, transition dates and history; plan control uses its own default |
 
-**Dependencies:** `GNI_UTILITY`, `CL`, `CR`, `LOAN_REPORT_API` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OVERDUE_TRANSIT_QUEUE, LOAN_OVERDUE_MAPPING, LOAN_PAYMENT_PLAN, KRD_TEKLIF_DETAY, CS_ACCOUNT, TRN_BROKER, GNI_UTILITY, LOAN_REPORT_API; [get_ovd_trs_oper_type](#get-ovd-trs-oper-type), [table_log_operation](#table-log-operation), [create_account](#create-account), [do_journal_entry](#do-journal-entry). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing product invokes R; per-group failures rollback and log batch errors. Preparation and final utility errors are outside the per-group handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-delinquency-and-status)
 
