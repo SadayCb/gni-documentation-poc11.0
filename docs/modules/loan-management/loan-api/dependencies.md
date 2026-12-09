@@ -4,13 +4,15 @@
 
 ## Scope
 
-This register traces **qualified, named package/service references across all 89 public API entries** in the existing [API Reference](api-reference.md). It replaces the former six-row example list with an indexed, cross-method view.
+This register traces **qualified, named package/service references across the previous 89-entry baseline** of the existing [API Reference](api-reference.md). It replaces the former six-row example list with an indexed, cross-method view.
 
 **Evidence level:** these are documentation-extracted qualified references. Most names correspond to callable PL/SQL packages, but their deployed object type and exact runtime contract require verification against the target schema. Textual extraction can confuse table aliases and package identifiers; suspicious names are not treated as verified standalone dependencies.
 
 | Measure | Result |
 |---|---:|
-| Public method entries examined | 89 |
+| Public method entries examined in previous baseline | 89 |
+| Current public API declarations | 91 |
+| Register reconciliation | Pending full source audit; newly documented methods not yet included in totals |
 | Named qualified dependency candidates after obvious-alias filtering | 26 |
 | Static and runtime dependency status | Not independently resolved against deployed database |
 | Internal package calls | Some are linked in the API; complete call graph pending source-level analysis |
