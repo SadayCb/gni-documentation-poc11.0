@@ -993,8 +993,21 @@ function get_gl_acc_from_matrix(p_product_code in number default null,
 
 **Description**
 
-Returns the stored feature or classification of a banking account. The lookup uses the account number and subaccount, together with the supplied branch where applicable, to select the matching `CS_ACCOUNT` record. This function reads account metadata and does not create or modify an account.
+Retrieves the stored ACCOUNT_FEATURE of a specific account in CS_ACCOUNT.
 
+##### 1. Lookup identity
+
+Match ACCOUNT_NO and ACCOUNT_SUB exactly to the supplied values. Match BRANCH_ID to NVL(P_BRANCH_NO,BRANCH_ID), so a NULL branch allows matching rows across branches with non-NULL branch identifiers. The SELECT INTO must yield exactly one row. It does not filter account closure, loan document or account type.
+
+##### 2. Result and exception fallback
+
+Return the column value unchanged using CS_ACCOUNT.ACCOUNT_FEATURE%TYPE. WHEN OTHERS returns NULL for every lookup exception, including no row or multiple rows. A stored NULL is indistinguishable from a failed lookup. For example, two branches containing the same account/subaccount can yield NULL when branch is omitted even if both have a feature assigned.
+
+##### 3. Effects
+
+Read-only direct implementation; no DML or explicit transaction control.
+
+**Source reference:** Body lines 4391–4408; Specification lines 304–307.
 
 **Signature**
 
@@ -1009,15 +1022,15 @@ function get_account_feature(p_branch_no   number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_no` | IN | Branch identifier |
-| `p_account_no` | IN | Supplied `p_account_no` input (number) |
-| `p_account_sub` | IN | Supplied `p_account_sub` input (number) |
+| `p_branch_no` | IN | Optional branch filter; NULL permits all non-NULL branch identifiers |
+| `p_account_no` | IN | Exact CS_ACCOUNT.ACCOUNT_NO |
+| `p_account_sub` | IN | Exact CS_ACCOUNT.ACCOUNT_SUB |
 
-**Returns:** `cs_account.account_feature%type` result; interpretation follows the documented purpose and source processing.
+**Returns:** Stored CS_ACCOUNT.ACCOUNT_FEATURE value or NULL on any caught lookup exception.
 
-**Dependencies:** `GLBL_TARIH` · [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** All lookup exceptions are suppressed and return NULL. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -2246,8 +2259,78 @@ function get_plan_paid_month_count(p_doc_no in varchar2,
 
 **Description**
 
-Evaluates a loan's repayment plan for control issues as of the supplied date. It examines relevant plan data and returns an error or control message when an inconsistency is identified. The function is used for validation and reporting rather than modifying the repayment schedule.
+Validates the consistency of an existing loan repayment plan against account balances, status-dependent account mappings and projected interest. It returns a diagnostic string rather than repairing the plan. It also delegates validation for tranche-based loans.
 
+##### 1. Prerequisites and exclusions
+
+Resolve MAX_INT_DIFF_CORR_AMOUNT through GET_GL_VALUE and GLBL.TO_NUMBER# during local initialization. Read the contract from KRD_TEKLIF_DETAY; failure invokes R with E-001. Return an empty string (NULL in Oracle) for KR_STATUS = 'A' or product 50001. If WITH_TRANCHE_INFO_YN = 'Y', return LOAN_TRANCHE_API.GET_PLAN_ERROR with the original document/date. Neither exclusion reaches the standard-plan checks.
+
+For other loans load KRD_ODEME_PLAN (E-002 on failure) and LOAN_SCHEDULE_TYPES by ODeme_plan_tip_lp. If the schedule-type lookup fails, record E-003 and default MAIN_BY_SCHEDULE and INT_BY_SCHEDULE to Y. Resolve the expected MAIN and INT account types from NORM to the loan's actual status via GET_ACC_TYPE_BY_STATUS.
+
+##### 2. Balance-to-plan reconciliation
+
+For each payment-plan-enabled account type, sum outstanding amounts from open plan rows and compare with the absolute aggregate signed debit-minus-credit balance of linked CS_ACCOUNT rows. Exclude principal/transit/overdue principal groups when MAIN_BY_SCHEDULE is not Y; similarly exclude interest groups when INT_BY_SCHEDULE is not Y. Also exclude types with active LOAN_INT_CALC_PARAMETERS for rate type INT when INT_CALC_METHOD = BY_RATIO or PEN when PEN_CALC_METHOD = BY_RATIO.
+
+Unequal totals produce E-004. If the mismatch is for the expected principal account, disable the subsequent interest-plan calculation checks. For example, eligible scheduled debt of 950 and an account balance of 1,000 produces a difference of 50. This is a full open-plan reconciliation, not a sum limited to P_DATE.
+
+A separate principal REMAIN_AMOUNT validation (E-005) exists in an IF block with the constant condition 1 = 2. It is disabled in the supplied implementation and cannot produce E-005 during normal execution.
+
+##### 3. Loan status and account-type consistency
+
+For each linked payable account with a nonzero signed balance, derive the expected account type by resolving any LOAN_ACC_TYPE_MAPPING.MAP_ACC_TYPE and then applying GET_ACC_TYPE_BY_STATUS for the actual loan status. If the stored type differs, add E-006.
+
+Apply the equivalent mapping to all open payment-plan rows (not just payable ones). An incorrect plan account type generates E-007 with its plan date. These checks remain active even when an E-004 principal discrepancy disables interest recalculation.
+
+##### 4. Interest recalculation prerequisites
+
+When the interest-check flag remains true, load the stop-rate and flow-rate collections through GET_STOP_RATIO_INFO and GET_FLOW_RATIO_INFO using their default parameters. Read the current absolute principal-account balance as remaining principal. No principal account produces E-012 and disables subsequent calculation. Read the signed current interest-account balance as accumulated interest; no row defaults to zero. Multiple matching account rows are not handled by these NO_DATA_FOUND handlers.
+
+Check every open interest-plan row for a corresponding principal row on the same date; missing principal produces E-008 and disables the detailed calculation. The matching principal row does not have to be open.
+
+##### 5. Project interest by schedule date
+
+Begin the calculation date at P_DATE. Iterate expected principal plan rows in ascending date order, starting from the earlier of P_DATE and the first prior open principal/interest row with positive outstanding amount (or P_DATE if none exists). The principal cursor itself does not filter closed rows.
+
+For a fixed-rate loan, calculate remaining principal × FAIZ_ORAN / 100 × GET_FACTOR(previous date, GREATEST(plan date,P_DATE), convention). GET_FACTOR forms a distinct sorted set of start/end dates and boundaries of stop-rate intervals containing either endpoint, creates adjacent intervals using LEAD, excludes segments wholly within a stop interval and sums GLBL_FAIZ.DAY_COUNT_BASIS_NEW over the rest. It does not generally clip all stop intervals to the requested bounds; fully internal intervals that contain neither endpoint are not added as boundary points. This describes the exact helper, rather than assuming universal exclusion of all suspension periods.
+
+For FLOW_RATE = Y, if the rate collection exists, has entries, and the plan date is not beyond the schedule maturity, accumulate interest over matching rate periods. The code handles both endpoints within a period, only the end within, only the start within, and a period strictly inside the calculation interval. When leaving a rate period it uses END_DATE + 1. It stops on an end-matching period and records E-009 and exits the principal loop if no such rate is found after scanning a nonempty applicable collection. When collection/date conditions are not met, the initialized calculated amount may stay zero; the code does not fall back to the fixed-rate formula in the FLOW_RATE branch.
+
+##### 6. Grace, due and future interest comparisons
+
+For each interest row on the principal plan date:
+- If IS_GRACE_PAYMENT = Y, set calculated interest to zero when CALC_INT_IN_GRACE = N. A positive scheduled interest amount on any grace row generates E-013.
+- Add calculated interest to the accumulated interest amount. A closed, positive interest row dated on or before P_DATE is skipped after accumulation.
+- If scheduled minus paid amount is zero, do nothing further for that row.
+- For plan dates on or before P_DATE, outstanding interest above accumulated interest generates E-010; subtract outstanding interest from the accumulator.
+- For future nonzero rows, compare outstanding interest to the rounded accumulated interest. A difference greater than MAX_INT_DIFF_CORR_AMOUNT generates E-011; reset the accumulator afterward. The additional equality-to-P_DATE predicate in this future branch cannot be true for an ordinary non-NULL date, given the preceding <= branch.
+
+After processing each principal row, subtract its outstanding amount from remaining principal only if it is open. Advance the previous calculation date to GREATEST(plan date,P_DATE).
+
+Illustration: if a future interest row has 50.10 outstanding, the calculated accumulated amount is 50.00 and the configured maximum correction is 0.05, E-011 is added (difference 0.10). This assumes all prerequisites and the future-row conditions are satisfied.
+
+##### 7. Diagnostic catalog
+
+| Code | Condition | Treatment |
+|---|---|---|
+| E-001 | Contract lookup failed | R |
+| E-002 | Schedule header lookup failed | R |
+| E-003 | Schedule type lookup failed | Collect; use schedule flags Y |
+| E-004 | Open schedule differs from account balance | Collect; principal mismatch disables interest projection |
+| E-005 | Incorrect remaining principal | Disabled branch |
+| E-006 | Nonzero payable balance in wrong status account type | Collect |
+| E-007 | Open plan row in wrong status account type | Collect |
+| E-008 | Interest row lacks matching principal row | Collect; disable interest projection |
+| E-009 | Applicable variable-rate scan fails to find terminal rate | Collect; exit calculation loop |
+| E-010 | Due outstanding interest exceeds accumulated amount | Collect |
+| E-011 | Future interest difference above tolerance | Collect |
+| E-012 | Expected principal account absent | Collect; disable projection |
+| E-013 | Positive planned interest on grace row | Collect |
+
+##### 8. Return and transaction behavior
+
+The private ADD_ERROR increments the total count for every collected diagnostic but appends text only while the counter is below 10, so at most nine numbered detail messages are returned. When details exist, prefix them with the loan document, WTI:N and total error count. No collected errors yields NULL. R calls are distinct from collected diagnostics. The function contains no direct DML or transaction control; errors from dependent routines or unhandled queries may propagate rather than being returned as a diagnostic.
+
+**Source reference:** supplied LOAN_API Body, lines 3339–3871 (GET_PLAN_ERROR implementation, before GET_NEW_ACC); Specification, lines 285–287.
 
 **Signature**
 
@@ -2262,13 +2345,13 @@ Function get_plan_error(p_doc_no varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_date` | IN | Effective/processing date |
+| `p_date` | IN | Reference date for due/future comparisons and interest projection; defaults to logical business date |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 collected diagnostic report (up to nine detail messages, total count retained), NULL if no collected errors/excluded, or delegated tranche result.
 
-**Dependencies:** `GLBL` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL, GLBL_FAIZ, KRD_TEKLIF_DETAY, KRD_ODEME_PLAN, LOAN_SCHEDULE_TYPES, LOAN_PAYMENT_PLAN, CS_ACCOUNT, LOAN_ACC_TYPES_PR, LOAN_ACC_TYPE_MAPPING, LOAN_INT_CALC_PARAMETERS, LOAN_TRANCHE_API; [get_gl_value](#get-gl-value), [get_acc_type_by_status](#get-acc-type-by-status). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** E-001/E-002 invoke R; E-003 through E-013 are collected under the conditions above (E-005 disabled); other failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2281,8 +2364,31 @@ Function get_plan_error(p_doc_no varchar2,
 
 **Description**
 
-Obtains the annuity installment amount associated with the specified loan. It uses the loan's scheduled repayment information and applies the requested return mode, including the `NO_ZERO` option. The function returns an amount and does not post an installment.
+Returns the sum of scheduled principal and interest installments on the next qualifying future payment date. It reads an existing plan rather than computing a theoretical annuity using a financial formula.
 
+##### 1. Find the qualifying date
+
+Use GLBL.GETSYSDATE as the reference. Find MIN(PLAN_DATE) strictly after that date among open rows of the requested document with HAS_PAYMENT_PLAN_YN = Y and account group MAIN or INT. The mode applies to individual scheduled amounts:
+
+| P_RETURN_TYPE | Date-selection condition |
+|---|---|
+| NO_ZERO (default) | NVL(PAYMENT_AMOUNT,0) > 0 |
+| WITH_ZERO | NVL(PAYMENT_AMOUNT,0) >= 0 |
+| Other or NULL | Neither branch matches |
+
+This is a test of the original scheduled amount, not outstanding amount after payments. The current business date is excluded.
+
+##### 2. Aggregate the selected installment
+
+On the selected date, sum PAYMENT_AMOUNT across all open, payment-plan-enabled MAIN and INT rows for the document. The outer query does not reapply the positivity filter, so negative or zero rows on that selected date are included. PAID_AMOUNT is not deducted, and the sum is not clamped to a positive value. No qualifying date or NULL sum returns zero via NVL.
+
+For example, a zero-only grace date on 10 January and an open future principal/interest pair of 200 and 30 on 10 February give 230 under NO_ZERO and zero under WITH_ZERO, assuming both dates are future relative to the business date.
+
+##### 3. Scope and effects
+
+Reads the standard LOAN_PAYMENT_PLAN and LOAN_ACC_TYPES_PR. There is no tranche dispatch, DML, commit, rollback or local exception handling. The method does not independently validate that the schedule is an annuity.
+
+**Source reference:** Body lines 3923–3950; Specification lines 290–292.
 
 **Signature**
 
@@ -2297,13 +2403,13 @@ Function get_Annuity_Amount(p_Doc_No      In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_Doc_No` | IN | Loan document identifier |
-| `p_return_type` | IN | Supplied `p_return_type` input (varchar2) |
+| `p_return_type` | IN | NO_ZERO selects first date with a positive scheduled amount; WITH_ZERO also accepts zero |
 
-**Returns:** `Number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER sum of scheduled MAIN/INT amounts at the selected future date; zero if no sum.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GLBL.GETSYSDATE, LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit application error; unsupported mode gives no matching date, and SQL errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2316,8 +2422,43 @@ Function get_Annuity_Amount(p_Doc_No      In Varchar2,
 
 **Description**
 
-Determines the first applicable repayment date from the supplied payment date, preferred payment day, installment interval, account type and loan maturity. The optional closed-plan check influences whether already closed installments are considered. It returns the selected start date for schedule processing.
+Determines a schedule start date by preferring an existing qualifying installment and otherwise advancing the configured payment date toward a future schedule boundary.
 
+##### 1. Calendar reference and schedule end
+
+Let B be GLBL.GETSYSDATE, D = GLBL_TARIH.ONCEKI_ISGUNU(B) + 1, and S = D-1 when D < B, otherwise D. This establishes the reference window using the previous working day. The local month interval is GREATEST(NVL(P_PYMT_PERIOD,1),1). A NULL P_PYMT_DATE invokes R with GNI_SYSTEM_GET_PYM_STARTDATE_NULL.
+
+Find MAX(PLAN_DATE) after D across all rows for the document, with P_LOAN_END_DATE as fallback. This is the working end E; the maximum is not restricted by account type, closed flag or supplied maturity.
+
+##### 2. Prefer an existing plan date
+
+Find MIN(PLAN_DATE) strictly after S for the requested document and account type. When NVL(P_PYMT_PERIOD,1) = -1, bypass closed/grace filtering. Otherwise require either an open row with P_CHECK_IS_CLOSED = Y, or P_CHECK_IS_CLOSED = N, and require IS_GRACE_PAYMENT in (N,Y). Other flag values normally match neither condition.
+
+If an eligible date exists, return GREATEST(existing date, P_PYMT_DATE) immediately. This early return does not pass through the final lower-bound validation or the fallback date reconstruction.
+
+##### 3. Fallback month advancement
+
+Initialize candidate C to P_PYMT_DATE. In each iteration:
+1. If GLBL_FAIZ.DAYS_BETWEEN2(E,C,'30/360 AZ') < 5, set C = E.
+2. Exit when C equals E or C is later than D (the existing-date variable is NULL on this path).
+3. Otherwise advance C by the normalized month interval using ADD_MONTHS.
+4. If its day exceeds P_PYMT_DAY, subtract the excess days. Cap C at E using LEAST.
+
+The five-day rule is based on the fixed 30/360 AZ convention, not necessarily actual elapsed days. A preferred day is applied in the loop only when it is smaller than the generated day.
+
+##### 4. Reconstruct the final payment date
+
+If C equals E, return E after validation. Otherwise combine C's month/year with P_PYMT_DAY when the original date precedes D, or with the original date's day-of-month when it does not. The NVL expression supplies a fallback month/year if C is NULL. Any exception in date reconstruction falls back to LAST_DAY(C).
+
+If the reconstructed result is earlier than D, invoke R with GNI_SYSTEM_GET_PYM_STARTDATE_SYSDATE. No additional working-day shift or final maturity cap is explicitly applied after reconstruction.
+
+For example, an eligible existing installment on 15 February and requested date 20 February produce 20 February via the early return. An unavailable day such as 31 in February during reconstruction uses month-end if TO_DATE raises.
+
+##### 5. Constraints and side effects
+
+The fallback loop has no iteration limit; a missing end date or invalid date inputs can prevent progress. The routine reads standard payment-plan rows and calendar helpers, with no direct DML, COMMIT or ROLLBACK. Only reconstruction has a local catch-all fallback; other errors can propagate.
+
+**Source reference:** Body lines 3952–4058; Specification lines 295–302.
 
 **Signature**
 
@@ -2337,18 +2478,18 @@ Function get_Pym_Startdate(p_Doc_No          In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_Doc_No` | IN | Loan document identifier |
-| `p_pymt_date` | IN | Supplied `p_pymt_date` input (Date) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (Number) |
-| `p_pymt_period` | IN | Supplied `p_pymt_period` input (Number) |
-| `p_acc_type` | IN | Loan account type |
-| `p_loan_end_Date` | IN | Supplied `p_loan_end_Date` input (date) |
-| `p_check_is_closed` | IN | Supplied `p_check_is_closed` input (varchar2) |
+| `p_pymt_date` | IN | Requested base payment date; must be non-NULL |
+| `p_pymt_day` | IN | Preferred day for month adjustment and fallback reconstruction |
+| `p_pymt_period` | IN | Month interval; -1 bypasses existing-plan filters, fallback interval at least one |
+| `p_acc_type` | IN | Exact account type for existing installment lookup |
+| `p_loan_end_Date` | IN | Fallback schedule end if no future plan maximum exists |
+| `p_check_is_closed` | IN | Y requires open installments; N bypasses closed filter |
 
-**Returns:** `Date` result; interpretation follows the documented purpose and source processing.
+**Returns:** DATE selected from existing plan or computed via fallback schedule logic.
 
-**Dependencies:** `GLBL_TARIH`, `GNI_MESSAGE`, `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL, GLBL_TARIH, GLBL_FAIZ, GNI_MESSAGE, LOAN_PAYMENT_PLAN. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing base date or reconstructed date earlier than calendar reference invokes R; reconstruction exceptions fall back to month-end. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2361,8 +2502,23 @@ Function get_Pym_Startdate(p_Doc_No          In Varchar2,
 
 **Description**
 
-Checks whether the specified date is an applicable payment date for the supplied loan. The function evaluates the loan's repayment schedule or date rules and returns its payment-date indicator. It is a validation lookup and does not record a payment.
+Checks whether any standard payment-plan row exists within a calendar interval ending on the requested date, rather than testing only an exact-day payment.
 
+##### 1. Calendar window
+
+Calculate lower boundary L = GLBL_TARIH.ONCEKI_ISGUNU(P_DATE) + 1. Count LOAN_PAYMENT_PLAN rows matching DOC_NO with PLAN_DATE BETWEEN L AND P_DATE, inclusive. The actual lower boundary depends on the configured working-day calendar.
+
+##### 2. Return rules
+
+Return Y when at least one row exists, otherwise N; NVL also defaults the local result to N. There is no condition on account type, IS_CLOSED, grace flag, paid amount or installment amount. A closed or zero-amount plan row can therefore produce Y.
+
+For example, assuming the previous working day for Monday 15 June is Friday 12 June, the inclusive window is 13–15 June. A row dated Sunday 14 June produces Y. This example assumes the stated calendar behavior, not an executed test.
+
+##### 3. Scope
+
+The method does not check tranche-specific plans or prove that payment was executed. No direct DML, transaction control or local exception handling.
+
+**Source reference:** Body lines 4410–4421; Specification line 309–310.
 
 **Signature**
 
@@ -2375,14 +2531,14 @@ Function is_Payment_Date(p_Document_No In Varchar2, p_Date Date)
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Document_No` | IN | Supplied `p_Document_No` input (Varchar2) |
-| `p_Date` | IN | Effective/processing date |
+| `p_Document_No` | IN | Loan document identifier matched against standard plan rows |
+| `p_Date` | IN | Upper inclusive boundary and input to previous-working-day helper |
 
-**Returns:** `Varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 Y if any matching plan row exists; N otherwise.
 
-**Dependencies:** `GLBL_TARIH` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL_TARIH.ONCEKI_ISGUNU, LOAN_PAYMENT_PLAN. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; calendar or query exceptions may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -3955,8 +4111,40 @@ function get_ovd_trs_oper_type(p_date               in date,
 
 **Description**
 
-Determines the overdue date associated with a loan and account type as of the supplied reference date. It examines loan, account and repayment-plan data, including tranche processing where applicable. The calculation mode selects normal reporting behavior or the date interpretation used for penalty calculation.
+Determines the effective overdue date for reporting or penalty-period calculations, incorporating product thresholds, grace-mode configuration, tranche dispatch and maturity-related debt. The returned value is a date, not a number of overdue days.
 
+##### 1. Configuration and standard threshold algorithm
+
+The loan and product configuration are read by joining KRD_TEKLIF_DETAY to PKRD_TURKOD_PR on URUN_KOD and matching SENED_NO. Exactly one row is required. DEFAULT is the reporting mode and FOR_PEN_CALC is the penalty mode. An unsupported non-NULL mode invokes R; the NOT IN check does not explicitly reject NULL. The threshold is OVERDUE_MIN_AMOUNT_MAIN for OVD_MAIN, OVERDUE_MIN_AMOUNT_INT for OVD_INT and zero otherwise. Configured NULL thresholds are not replaced with zero.
+
+The standard-plan threshold algorithm joins LOAN_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by ACC_TYPE. It selects open, payment-plan-enabled rows with positive PAYMENT_AMOUNT minus NVL(PAID_AMOUNT,0), dated on or before P_DATE. It calculates the cumulative outstanding sum by document in ascending PLAN_DATE order using a ROWS window. The returned date is the earliest date where the cumulative sum is strictly greater than the relevant threshold. The first overdue row is therefore not necessarily the returned date. A threshold of 20 with installments of 10 on 1 June and 15 on 5 June yields 5 June once both are eligible. Equality with the threshold is insufficient. No qualifying threshold crossing yields NULL.
+
+If WITH_TRANCHE_INFO_YN = 'Y', call LOAN_TRANCHE_API.GET_OVD_DATE with document, account type and date; the wrapper does not forward P_CALC_MODE. Otherwise, if product IS_PEN_CALC_ON_INT = 'Y', P_ACC_TYPE = 'OVD_MAIN' and P_CALC_MODE = 'FOR_PEN_CALC', combine eligible OVD_MAIN rows with eligible OVD_INT rows for which a same-date MAIN grace-payment row exists in the same document (payment-plan-enabled). The EXISTS check does not require that principal grace row to be open. Apply the cumulative principal threshold to the combined rows. This branch precedes the ordinary reporting logic.
+
+##### 2. Product 50001 balance guard
+
+Before tranche dispatch or standard schedule selection, for product 50001 and account selector OVD_MAIN or OVD_INT, query matching CS_ACCOUNT records and compute the maximum signed credit-minus-debit balance (including daily movements), defaulting to zero. When that maximum equals zero, immediately return NULL. This guard uses MAX, not SUM or ABS, and does not restrict closed accounts. The early return also bypasses the maturity fallback.
+
+##### 3. Grace-mode selection in ordinary processing
+
+When the tranche and combined penalty branches do not apply, NVL(OVERDUE_GRACE_DAYS_TYPE,'STANDART') determines the following paths:
+
+| Mode | Result |
+|---|---|
+| STANDART or KOS | Earliest threshold crossing for the requested overdue account group |
+| Other non-NULL value (including INDIVIDUAL) | GREATEST of the requested group's threshold-crossing date and the principal group's threshold-crossing date |
+
+The second path separately applies the principal minimum threshold to OVD_MAIN and the requested group's threshold to that group. Oracle GREATEST returns NULL when either date is NULL; it is not a NULL-skipping maximum. For example, if interest crosses its threshold on 3 June and principal on 7 June, the second path yields 7 June. If principal has not crossed its threshold, the result is NULL before maturity fallback.
+
+##### 4. Maturity fallback
+
+If P_DATE is strictly later than BITME_TAR and the computed overdue date is NULL, calculate signed outstanding debt as SUM(NVL(DEBIT,0)+NVL(DAILY_DEBIT,0)-NVL(CREDIT,0)-NVL(DAILY_CREDIT,0)) from linked payable CS_ACCOUNT rows joined to account-type configuration. OVD_MAIN uses MAIN, MAIN_TRS and OVD_MAIN groups; OVD_INT uses COM, INT, INT_TRS and OVD_INT. If the signed total is positive, return maturity as the overdue date. Zero, negative or NULL debt does not activate the fallback. There is no fallback on maturity day itself.
+
+##### 5. Comparison and operational effects
+
+Unlike [get_ovd_date_old](#get-ovd-date-old), this version has the product 50001 guard and separate grace-mode logic. It does not calculate the number of grace days or modify payment rows. No direct DML, COMMIT, ROLLBACK or local exception handler is present. Loan/product lookup failures, dependent errors and SQL exceptions can propagate.
+
+**Source reference:** supplied LOAN_API Body, lines 4060–4258; Specification, lines 254–258.
 
 **Signature**
 
@@ -3973,15 +4161,15 @@ Function get_ovd_date(p_doc_no   varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_acc_type` | IN | Loan account type |
-| `p_date` | IN | Effective/processing date |
-| `p_calc_mode` | IN | Supplied `p_calc_mode` input (varchar2) |
+| `p_acc_type` | IN | Overdue account group, normally OVD_MAIN or OVD_INT |
+| `p_date` | IN | Inclusive plan cutoff; also compared to maturity for fallback |
+| `p_calc_mode` | IN | DEFAULT for reporting, FOR_PEN_CALC for combined principal/eligible interest logic |
 
-**Returns:** `date` result; interpretation follows the documented purpose and source processing.
+**Returns:** DATE of threshold crossing, tranche-derived date, maturity fallback or NULL.
 
-**Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, CS_ACCOUNT, LOAN_TRANCHE_API. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Unsupported non-NULL calculation mode invokes R; query and delegated errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-delinquency-and-status)
 
@@ -3994,8 +4182,41 @@ Function get_ovd_date(p_doc_no   varchar2,
 
 **Description**
 
-Calculates an overdue date using the earlier implementation of the loan overdue-date rules. It selects matching loan, account and payment-plan records and applies the requested reporting or penalty-calculation mode. This legacy function is retained separately from `get_ovd_date` and should not be assumed to apply identical logic.
+Retains the earlier public overdue-date calculation. It shares the cumulative threshold and penalty-mode logic of GET_OVD_DATE, but has no product-50001 balance guard and does not apply the newer grace-mode-dependent date combination.
 
+##### 1. Inputs, threshold calculation and tranche dispatch
+
+The loan and product configuration are read by joining KRD_TEKLIF_DETAY to PKRD_TURKOD_PR on URUN_KOD and matching SENED_NO. Exactly one row is required. DEFAULT is the reporting mode and FOR_PEN_CALC is the penalty mode. An unsupported non-NULL mode invokes R; the NOT IN check does not explicitly reject NULL. The threshold is OVERDUE_MIN_AMOUNT_MAIN for OVD_MAIN, OVERDUE_MIN_AMOUNT_INT for OVD_INT and zero otherwise. Configured NULL thresholds are not replaced with zero.
+
+The standard-plan threshold algorithm joins LOAN_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by ACC_TYPE. It selects open, payment-plan-enabled rows with positive PAYMENT_AMOUNT minus NVL(PAID_AMOUNT,0), dated on or before P_DATE. It calculates the cumulative outstanding sum by document in ascending PLAN_DATE order using a ROWS window. The returned date is the earliest date where the cumulative sum is strictly greater than the relevant threshold. The first overdue row is therefore not necessarily the returned date. A threshold of 20 with installments of 10 on 1 June and 15 on 5 June yields 5 June once both are eligible. Equality with the threshold is insufficient. No qualifying threshold crossing yields NULL.
+
+If WITH_TRANCHE_INFO_YN = 'Y', call LOAN_TRANCHE_API.GET_OVD_DATE with document, account type and date; the wrapper does not forward P_CALC_MODE. Otherwise, if product IS_PEN_CALC_ON_INT = 'Y', P_ACC_TYPE = 'OVD_MAIN' and P_CALC_MODE = 'FOR_PEN_CALC', combine eligible OVD_MAIN rows with eligible OVD_INT rows for which a same-date MAIN grace-payment row exists in the same document (payment-plan-enabled). The EXISTS check does not require that principal grace row to be open. Apply the cumulative principal threshold to the combined rows. This branch precedes the ordinary reporting logic.
+
+##### 2. Ordinary reporting path
+
+Outside the tranche and combined penalty branches, use only the requested overdue account group's threshold-crossing date. The configuration field OVERDUE_GRACE_DAYS_TYPE is selected into a local variable but is not used in the executable decision logic.
+
+##### 3. Maturity fallback
+
+If P_DATE is strictly later than BITME_TAR and the computed overdue date is NULL, calculate signed outstanding debt as SUM(NVL(DEBIT,0)+NVL(DAILY_DEBIT,0)-NVL(CREDIT,0)-NVL(DAILY_CREDIT,0)) from linked payable CS_ACCOUNT rows joined to account-type configuration. OVD_MAIN uses MAIN, MAIN_TRS and OVD_MAIN groups; OVD_INT uses COM, INT, INT_TRS and OVD_INT. If the signed total is positive, return maturity as the overdue date. Zero, negative or NULL debt does not activate the fallback. There is no fallback on maturity day itself.
+
+##### 4. Version comparison
+
+| Behavior | GET_OVD_DATE_OLD | GET_OVD_DATE |
+|---|---|---|
+| Cumulative strict threshold | Yes | Yes |
+| Eligible overdue interest combined for principal penalty mode | Yes | Yes |
+| Tranche dispatch and maturity fallback | Yes | Yes |
+| Product 50001 zero-balance early return | No | Yes |
+| Grace-mode-dependent GREATEST of principal/requested group dates | No | Yes |
+
+For example, with an interest threshold-crossing date of 3 June and a principal crossing of 7 June under INDIVIDUAL mode, the old ordinary interest path returns 3 June while the new one returns 7 June, assuming no earlier guard or tranche dispatch applies.
+
+##### 5. Effects and errors
+
+The method is read-only in its direct implementation. It has no local exception handler or explicit transaction control. Invalid non-NULL mode invokes R; lookup errors and dependent exceptions can propagate. See [get_ovd_date](#get-ovd-date) for the current implementation.
+
+**Source reference:** supplied LOAN_API Body, lines 4260–4389; Specification, lines 260–263.
 
 **Signature**
 
@@ -4011,15 +4232,15 @@ Function get_ovd_date_old(p_doc_no   varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_acc_type` | IN | Loan account type |
-| `p_date` | IN | Effective/processing date |
-| `p_calc_mode` | IN | Supplied `p_calc_mode` input (varchar2) |
+| `p_acc_type` | IN | Overdue account group, normally OVD_MAIN or OVD_INT |
+| `p_date` | IN | Inclusive plan cutoff and reference date for maturity fallback |
+| `p_calc_mode` | IN | DEFAULT reporting or FOR_PEN_CALC combined penalty selection |
 
-**Returns:** `date` result; interpretation follows the documented purpose and source processing.
+**Returns:** DATE of threshold crossing, delegated tranche date, maturity fallback or NULL.
 
-**Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, CS_ACCOUNT, LOAN_TRANCHE_API. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid non-NULL calculation mode invokes R; lookup errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-delinquency-and-status)
 
@@ -5182,8 +5403,23 @@ function get_additional_info(p_Tx_fid number, p_tag_name varchar2)
 
 **Description**
 
-Determines whether the specified memorandum corresponds to an online loan offer. It looks up the memorandum-related record in `KRD_SCOR_MAIN` and evaluates the stored offer classification. The result is an indicator used by callers to distinguish online offers from other offer types.
+Classifies a memorandum as online by testing its identifier and recursively tracing its linked application identifiers.
 
+##### 1. Direct classification
+
+If P_MEMORANDUM_ID LIKE 'LO%', immediately return Y without querying the database. This checks the identifier prefix; it does not verify that a matching memorandum exists.
+
+##### 2. Follow the application chain
+
+Otherwise iterate KRD_SCOR_MAIN rows whose ERIZE_KOD equals the input. For the first row encountered, return N if ERIZE_APP is NULL; otherwise recursively invoke IS_ONLINE_OFFER with ERIZE_APP and return its result. If no row matches, return N. The cursor has no ORDER BY and the return inside the loop means it does not inspect later matching rows.
+
+For example, a memorandum A linked to B, which is linked to LO123, returns Y. A chain ending at a row without an application link returns N. These are hypothetical identifiers.
+
+##### 3. Constraints and effects
+
+No cycle detection or recursion-depth guard exists. Cyclic application links can recurse until a runtime resource limit is reached. NULL input normally yields N because neither the prefix test nor the equality query selects a match. There is no local exception handler, direct DML, commit or rollback.
+
+**Source reference:** Body lines 4423–4440; Specification line 312.
 
 **Signature**
 
@@ -5195,13 +5431,13 @@ function is_online_offer(p_memorandum_id varchar2) return varchar2;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_memorandum_id` | IN | Supplied `p_memorandum_id` input (varchar2) |
+| `p_memorandum_id` | IN | Memorandum/application identifier; direct LO prefix or recursively linked ERIZE_APP |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 Y for an LO-prefix identifier reached directly or recursively; otherwise N.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_SCOR_MAIN; recursive IS_ONLINE_OFFER call. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; recursive or query errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
