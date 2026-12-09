@@ -349,7 +349,62 @@ Creates, converts, and evaluates tranche-level repayment plans.
 
 **Description**
 
-Creates payment plans for eligible tranches. Selects tranche-enabled loans in specified branch/date/document scope and iterates tranche info. Uses configured schedule creation type and temporary schedule rows to produce payment-plan entries, transaction metadata and history.
+Creates a deferred initial repayment plan for an eligible tranche that does not yet have payment-plan support. It registers an EOD operation, captures pre-change snapshots, generates or constructs installments and enables the tranche's payment-plan flag.
+
+##### 1. Selection and date boundaries
+
+Set the eligibility boundary to GLBL_TARIH.SONRAKI_ISGUNU(P_DATE) - 1, while separately capturing GLBL.GETSYSDATE for loan-level history. Join KRD_TEKLIF_DETAY and LOAN_TRANCHE_INFO by document. Require:
+
+- Optional document match using equality to NVL(P_DOC_NO,DOC_NO).
+- Contract branch BETWEEN P_MIN_ID AND P_MAX_ID (no NVL on explicit NULL bounds).
+- NVL(tranche MAIN_AMOUNT,0) + NVL(tranche INT_AMOUNT,0) > 0.
+- WITH_PAYMENT_PLAN = N.
+
+| SCHEDULE_CREATION_TYPE | Additional selection |
+|---|---|
+| END_GRACE | GRACE_END_DATE <= next working day minus one |
+| TRN_DATE | TRN_DATE <= P_DATE |
+| Other or NULL | Admitted by the third OR branch for subsequent processing |
+
+There is no explicit contract KDATE or WITH_TRANCHE_INFO_YN filter in this cursor. Non-NULL unsupported creation types subsequently invoke R; NULL does not satisfy the procedural NOT IN validation.
+
+##### 2. Transaction and pre-change state
+
+Clear LOAN_API additional data, allocate a FID and register EOD with the PLAN_CREATION caller, procedure LOAN_PLAN_CREATION and branch 801. Snapshot both LOAN_TRANCHE_INFO and LOAN_TRANCHE_PAYMENT_PLAN for the selected tranche. Retrieve the base KRD_ODEME_PLAN record through the private GET_LOAN_SCHE_INFO accessor.
+
+Calculate the initial payment date using CALCULATE_DATE with the PYMT_DATE token, original tranche transaction date, grace end, tranche maturity and payment day. Set the live tranche WITH_PAYMENT_PLAN to Y, using tranche number alone. Record I-mode tranche history for PLAN_CREATION, EOD_SOD E, with default zero movement amounts, dated P_DATE.
+
+##### 3. Normalize generation settings
+
+Start with NVL(tranche INT_RATIO,contract FAIZ_ORAN), and use tranche maturity as schedule end.
+
+- BY_RANGE forces local schedule number 4, principal payment period -1 and interest rate zero.
+- HAS_SCHEDULE_CONVERSION = Y changes the working schedule end to CALCULATE_DATE(PYMT_DATE, conversion date, conversion date, tranche maturity, payment day).
+- ON_DUE_DAY sets local interest ratio and local tranche interest amount to zero. This is a change to the cursor record used for generation, not a direct update of stored INT_AMOUNT.
+
+Delete all ODEME_PLAN_TMP rows before generation. This unfiltered deletion assumes appropriate temporary-workspace isolation.
+
+##### 4. Generate principal and interest installments
+
+If MAIN_AMOUNT > 0, invoke LOAN_API.CREATE_SCHEDULE using the original tranche date as start, derived first payment date for principal and interest, working end date, regular principal only, effective rate, tranche convention, original (or locally overridden) periods and stop intervals from LOAN_API.GET_STOP_RATIO_INFO. Remaining interest is zero for BY_RANGE and otherwise the local tranche interest amount.
+
+For BY_RANGE with positive local INT_AMOUNT, insert an additional open, zero-paid INT invoice directly into LOAN_TRANCHE_PAYMENT_PLAN. The invoice date is calculated using the tranche's INT_CREATION_TYPE. The account type is mapped from INT to the current status, and REMAIN_AMOUNT is zero.
+
+If MAIN_AMOUNT is not positive, instead insert one temporary row with zero principal, the derived payment date, local interest amount and zero remaining principal. Its two grace flags are N.
+
+##### 5. Persist the schedule and history
+
+For every row in ODEME_PLAN_TMP insert two open, zero-paid plan rows: one for the mapped MAIN type and one for mapped INT. Both use ANAPARA_ODE_TAR and ANAPARA_KALAN_TUTAR. Neither branch filters temporary rows by document or excludes zero payment amounts. The INSERT does not explicitly copy grace flags.
+
+Finalize additional data and create I-mode PLAN_CREATION loan history with EOD_SOD E. The loan-level history date is the captured GLBL.GETSYSDATE, whereas tranche history uses P_DATE. There is no direct journal-posting call or final plan control in this method.
+
+Example: assuming generation returns principal 100 and interest 10 on one date, two plan rows are inserted with those amounts and paid amount zero. If a BY_RANGE invoice is also applicable, it is a separate inserted interest row, not part of this illustrative two-row copy.
+
+##### 6. Transaction boundary
+
+COMMIT each successfully processed tranche after loan history. The per-tranche WHEN OTHERS calls R with document, tranche number and SQLERRM; there is no explicit ROLLBACK. The schedule engine can independently persist its autonomous request/error log. Earlier committed candidates cannot be undone by rolling back a later one. Runtime effects of registration, R and delegated methods have not been tested.
+
+**Source reference:** current LOAN_TRANCHE_API Body lines 3983–4215.
 
 **Signature**
 
@@ -364,16 +419,14 @@ procedure do_payment_plan_creation(p_date   date default glbl.getsysdate,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_min_id` | IN | Lower branch/processing range boundary. |
-| `p_max_id` | IN | Upper branch/processing range boundary. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
+| `p_date` | IN | Eligibility reference date and tranche-history date; loan history uses captured GLBL.GETSYSDATE |
+| `p_min_id` | IN | Inclusive lower branch bound; declared default 0, explicit NULL does not broaden scope |
+| `p_max_id` | IN | Inclusive upper branch bound; declared default 9999, explicit NULL does not broaden scope |
+| `p_doc_no` | IN | Optional document selector for tranche candidates |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, LOAN_TRANCHE_INFO, KRD_ODEME_PLAN, ODEME_PLAN_TMP, LOAN_TRANCHE_PAYMENT_PLAN, GLBL_TARIH, TRN_BROKER, LOAN_API; [calculate_date](#calculate-date), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 3982–4215.*
+**Errors:** Unsupported non-NULL schedule creation rule or dependent failure reaches R; per-tranche handler adds context; no explicit rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-schedules)
 
@@ -384,7 +437,65 @@ procedure do_payment_plan_creation(p_date   date default glbl.getsysdate,
 
 **Description**
 
-Processes active, tranche-enabled loans marked for schedule conversion where `SCHEDULE_CONVERSION_DATE` is no later than the computed next-working-day boundary. It joins the loan master to its base repayment plan and product settings, registers an EOD `PLAN_CONVERSION` transaction, and requires a unique `PENDING` conversion mapping in `PKRD_ODETIP_PR`. It retrieves the target `LOAN_SCHEDULE_TYPES` record and applies the converted schedule and corresponding tranche plan changes. Missing or duplicate mappings are reported explicitly.
+Converts eligible tranche-enabled contracts from their original schedule to a configured pending schedule, replacing regular principal installments and reconstructing the remaining-principal column. It also registers contract/schedule configuration changes for mapped application through LOAN_API.
+
+##### 1. Candidate selection and registration
+
+Compute next-working-day-minus-one from P_DATE. Join active KRD_TEKLIF_DETAY to PKRD_TURKOD_PR by product and KRD_ODEME_PLAN by document. Require tranche flag Y, HAS_SCHEDULE_CONVERSION = Y, conversion date <= that boundary, and optional document equality to NVL(P_DOC_NO,document). No branch selector is present.
+
+Clear additional data, allocate one FID per selected contract, and register EOD with the PLAN_CONVERSION caller, procedure PLAN_CONVERSION and branch 801.
+
+##### 2. Configuration and mapped changes
+
+Find exactly one PKRD_ODETIP_PR row for the product FID with HAS_SCHEDULE_CONVERSION = Y and SCHEDULE_CONVERSION_TYPE = PENDING. Its ODEME_AD identifies exactly one LOAN_SCHEDULE_TYPES row. Both lookup blocks distinguish NO_DATA_FOUND, TOO_MANY_ROWS and other exceptions and call R.
+
+Register these old/new values using LOAN_API.ADD_COLUMN_UPDATE:
+
+| Tag | Old value | New value |
+|---|---|---|
+| SCHEDULE_NO | Current base schedule ODEME_PLAN_TIP_LP | Target schedule number |
+| SCHEDULE_NO_T | Contract ODEME_PLAN | Target schedule number |
+| HAS_SCHEDULE_CONVERSION | Existing flag | N |
+| IS_PEN_CALC_ON_INT | Existing flag | N |
+| PYM_ORDER_TYPE | Existing order | STANDART |
+
+These are mapped tags, not direct assignments to tables at this point. Their physical targets and application depend on LOAN_HISTORY_MAPPING and FINALIZE_ADDTIONAL_PROCESS.
+
+##### 3. Select main tranches and derive schedule
+
+Select self-linked tranches (TRANCHE_NO = MAIN_TRANCHE_NO) of the current document with MAIN_AMOUNT > 0. The routine does not require exactly one such tranche. For each, snapshot the master and plan, load the base repayment header, obtain MAX(PLAN_DATE) of the tranche plan, and compute NEXT_PYMT_DATE from that date plus one day using the tranche maturity and payment day.
+
+Enable WITH_PAYMENT_PLAN using tranche number. Effective rate = NVL(tranche INT_RATIO,contract FAIZ_ORAN), or zero for ON_DUE_DAY posting. Generate the target schedule with the latest plan date as accrual start, the new payment date for principal and interest, tranche maturity, MAIN_AMOUNT + OVD_MAIN_AMOUNT as offer amount, remaining interest zero, target periods/grace patterns and configured stop intervals.
+
+##### 4. Correct the first generated installment
+
+Compute first interest independently:
+
+`ROUND(MAIN_AMOUNT × effective rate / 100 × DAY_COUNT_BASIS_NEW(next working day after latest plan date - 1, first payment date, tranche convention), 2)`
+
+Close all existing mapped MAIN plan rows for the document by setting PAYMENT_AMOUNT = NVL(PAID_AMOUNT,0) and IS_CLOSED = Y. This UPDATE does not restrict tranche or plan date.
+
+Insert new MAIN rows using generated principal minus OVD_MAIN_AMOUNT when the generated date equals the first payment date; otherwise use generated principal. Insert mapped INT rows using the independent first-interest value on that date, otherwise generated interest. The interest SELECT retains rows when NVL(effective rate,-1) != 0 or generated principal plus interest > 0. Both SELECTs read all temporary rows, with no document filter.
+
+Illustration: if the generated first principal is 150 and the existing overdue principal is 40, the inserted first regular principal is 110. There is no GREATEST(...,0) clamp; a larger overdue amount can yield a negative inserted amount. This example is arithmetic, not an Oracle test.
+
+##### 5. Reconstruct remaining principal
+
+Use MERGE from open plan-enabled MAIN, MAIN_TRS and OVD_MAIN rows of the selected tranche. Compute the sum of scheduled PAYMENT_AMOUNT on preceding rows in descending PLAN_DATE order (ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), defaulting NULL to zero. The sum does not subtract PAID_AMOUNT. Match target by document, tranche and plan date, without account type; update REMAIN_AMOUNT where it differs.
+
+With one principal row per date, amounts 100, 200, 300 in chronological order give remaining amounts 500, 300, 0. Multiple principal-group rows on one date can generate multiple source matches because the window and MERGE do not aggregate by date or add a tie-breaker. NULL target remaining amounts do not pass the inequality predicate. Actual merge cardinality requires schema/data verification.
+
+##### 6. Record conversion and apply metadata
+
+Create I-mode tranche history for PLAN_CONVERSION, EOD_SOD E, with zero/default movement amounts. A per-tranche exception calls R with document and tranche. Inside the tranche loop, finalize LOAN_API metadata and create I-mode loan history using P_DATE and the shared contract FID.
+
+The finalization/history calls are inside the loop, so a contract with no eligible self-linked tranche does not reach them; multiple eligible tranches require attention to shared metadata state. The explicit final plan-control call is commented out.
+
+##### 7. Transaction and implementation limits
+
+No explicit COMMIT or ROLLBACK in the public wrapper, no direct journal call and no outer exception handler. The delegated generator autonomously logs requests. Plan and contract effects rely on the caller's transaction, valid mapped configuration, temporary workspace isolation and the delegated services. Do not infer that all historical or overdue rows are deleted; the active closure update specifically targets mapped MAIN across the loan.
+
+**Source reference:** current Body lines 4216–4471.
 
 **Signature**
 
@@ -397,14 +508,12 @@ procedure do_payment_plan_conversion(p_date   date default glbl.getsysdate,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
+| `p_date` | IN | Processing date; conversion eligibility extends through next working day minus one; used for history |
+| `p_doc_no` | IN | Optional document selector for eligible active conversion contracts |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, KRD_ODEME_PLAN, PKRD_ODETIP_PR, LOAN_SCHEDULE_TYPES, LOAN_TRANCHE_INFO, LOAN_TRANCHE_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, ODEME_PLAN_TMP, GLBL_FAIZ, GLBL_TARIH, TRN_BROKER, LOAN_API; [calculate_date](#calculate-date), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 4215–4472.*
+**Errors:** Missing/duplicate conversion mapping or target schedule invokes R; inner tranche handler adds context; MERGE, generator and other errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-schedules)
 
@@ -544,7 +653,63 @@ Allocates incoming funds and executes tranche-specific payments.
 
 **Description**
 
-Combines unpaid payable payment-plan rows with tranche balance components and account-type settings. It orders candidate amounts by configured allocation order, due date and tranche/payment priorities, then assigns positive requested payments subject to each candidate's remaining amount. The output associates allocations with tranche numbers and marks future MAIN payments for schedule updates.
+Splits preselected loan-account payment amounts across tranche-level candidates. It does not independently decide the total amount to collect from a customer, post accounting entries or settle the schedule.
+
+##### 1. Input iteration
+
+Capture GLBL.GETSYSDATE and initialize an empty output collection. Iterate the input collection from FIRST through LAST when COUNT > 0, assuming its indexes can be accessed consecutively. Only a positive PYMT_AMOUNT enters the candidate query. Each input record is allocated independently by its exact ACC_TYPE; the routine does not consolidate duplicate input account records or reserve previously assigned amounts in database state.
+
+##### 2. Scheduled candidates
+
+Join LOAN_TRANCHE_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by ACC_TYPE and LOAN_TRANCHE_INFO by TRANCHE_NO. Require exact document and requested account type, payable Y, plan-enabled Y, tranche WITH_PAYMENT_PLAN Y and a nonzero outstanding amount (NVL(payment,0) - NVL(paid,0)). For account group INT, require PLAN_DATE <= logical date; other groups have no such date cutoff. There is no explicit IS_CLOSED filter.
+
+Candidate amount = scheduled outstanding; candidate balance = the corresponding tranche balance bucket, resolved by mapping the plan account type from current loan status to NORM. The ten recognized buckets are MAIN, MAIN_TRS, INT, INT_TRS, OVD_MAIN, OVD_INT, OVD_CALC_INT, TRS_CALC_INT, PEN_MAIN and INT_VIRT; unmatched types project zero.
+
+Assign ALLOCATE_ORDER = 0 when the plan date is due or TRANCHE_TYPE differs from TAXIT; otherwise 1. Future dates are kept as their original plan dates.
+
+##### 3. Balance-derived candidates
+
+UNPIVOT the same ten live tranche balance buckets for the document and map the account types from NORM to the supplied loan status. The candidate query selects nonzero calculated amounts matching the requested account type and payable configuration, when:
+
+- HAS_PAYMENT_PLAN_YN = N, or
+- account group is INT, or
+- tranche WITH_PAYMENT_PLAN = N.
+
+For the literal INT bucket before mapping, reduce candidate amount by the sum of outstanding due INT plan rows for the same document/tranche. That sum does not filter IS_CLOSED. Other buckets are used directly. Preserve the original live bucket as BALANCE. Assign ALLOCATE_ORDER = 1 and PLAN_DATE = logical date. Both scheduled and balance candidates use UNION ALL, not deduplication.
+
+##### 4. Cross-tranche priority
+
+Join LOAN_TRANCHE_TYPES by tranche type. Order the combined candidates by the following keys, all ascending:
+
+| Priority | Key |
+|---:|---|
+| 1 | ALLOCATE_ORDER |
+| 2 | PLAN_DATE |
+| 3 | Tranche type ORDER_GROUP |
+| 4 | Type PYM_ORDER when WITH_PAYMENT_PLAN = Y; otherwise 999 |
+| 5 | Tranche transaction date |
+| 6 | Type PYM_ORDER |
+| 7 | TRANCHE_NO |
+
+This is per input account type; the account-level priority is already reflected in the input collection. A tranche without a matching type configuration is not selected.
+
+##### 5. Assign amounts and track schedule updates
+
+Initialize G_HAS_SCHEDULE_UPDATE(tranche) to N when first encountering a candidate for that tranche, even if no positive assignment occurs. For requested remaining amount R and candidate amount C, set assignment to R if R <= C, otherwise C. Then subtract C (not assignment) from R. Emit only a strictly positive assignment, and exit the candidate loop when R <= 0.
+
+When a positive assignment has literal mapped ACC_TYPE = MAIN and candidate PLAN_DATE > logical date, set that tranche's global schedule-update marker to Y. This literal test does not independently match NPL_MAIN. The associative array is not reset in this procedure; the generating wrapper resets it before calling.
+
+The source does not cap each candidate by the projected BALANCE, clamp negative candidate amounts, or validate the final allocated total. A negative candidate can increase the remaining request even though no negative allocation row is emitted. These are literal algorithm properties, not verified production defects.
+
+Example: assume an input MAIN payment of 150, an earlier due candidate of 100 for tranche A and a later future candidate of 100 for tranche B, in the stated order. Allocate 100 to A and 50 to B; the latter receives schedule-update marker Y. If both candidates total only 120, the procedure returns the available 120 without a separate remainder error.
+
+##### 6. Output and transaction scope
+
+Return P_FINAL_LIST containing one record per positive candidate allocation. Copy source account coordinates, allocation type, partner flag, payment routing and original input PLAN_AMOUNT; replace BALANCE with the candidate bucket, PYMT_AMOUNT with assignment and set TRANCHE_NO. The constructor does not explicitly set WITH_PAYMENT_PLAN. Repeated candidate rows for one tranche/account may therefore appear before aggregation by the wrapper.
+
+No direct DML, COMMIT, ROLLBACK or local exception handler. Package schedule-update markers are the side effect. See [generate_allocated_payment_list](#generate-allocated-payment-list) for aggregation and [do_tranche_operation](#do-tranche-operation) for stage dispatch.
+
+**Source reference:** current Body lines 4507–4710.
 
 **Signature**
 
@@ -559,16 +724,14 @@ procedure distribute_payments_between_tranches(p_doc_no       in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_loan_status` | IN | Loan status governing processing rules. |
-| `p_payment_list` | IN | Payment account collection input. |
-| `p_final_list` | OUT | Output collection of tranche-assigned payment rows. |
+| `p_doc_no` | IN | Exact document whose scheduled and balance-derived tranche candidates are selected |
+| `p_loan_status` | IN | Source/target loan status for mapping candidate account types and live buckets |
+| `p_payment_list` | IN | Input account payment rows; positive payment values allocated separately |
+| `p_final_list` | OUT | OUT collection of positive per-candidate tranche allocations, before wrapper aggregation |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_TRANCHE_INFO, LOAN_ACC_TYPES_PR, LOAN_TRANCHE_TYPES, GLBL.GETSYSDATE, G_HAS_SCHEDULE_UPDATE; [LOAN_API.get_acc_type_by_status](../loan-api/api-reference.md#get-acc-type-by-status). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 4506–4711.*
+**Errors:** No explicit remainder/amount validation or local exception handler; mapping, SQL and collection-access errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payments-and-allocation)
 
@@ -579,7 +742,31 @@ procedure distribute_payments_between_tranches(p_doc_no       in varchar2,
 
 **Description**
 
-Produces allocation records for one tranche. Uses requested amount, operation, loan status and tranche account list; delegates shared allocation ordering to loan_api.generate_allocated_payment_list and builds tranche-specific resulting account collection.
+Builds a tranche-assigned payment collection from either a supplied loan-level allocation or the standard LOAN_API allocation engine. It retains specified partner-principal rows and consolidates candidate-level results.
+
+##### 1. Resolve the initial loan-level allocation
+
+Copy P_LOAN_ACCOUNTS into a local collection. If it is atomically NULL or empty, call LOAN_API.GENERATE_ALLOCATED_PAYMENT_LIST with the document, operation and P_PYM_AMOUNT, receiving a loan-level list and a local schedule-update flag. This local flag is not subsequently used. A nonempty input is used as supplied, without calling that allocator or independently reconciling its sum to P_PYM_AMOUNT.
+
+Initialize the output collection and reset the global associative array G_HAS_SCHEDULE_UPDATE. Call DISTRIBUTE_PAYMENTS_BETWEEN_TRANCHES using the loan document, status and initial list. The public P_TRANCHE_NO parameter is not referenced in the active implementation: the wrapper does not restrict the distribution to that tranche.
+
+##### 2. Preserve partner-principal allocation
+
+From the initial list, select literal LP_MAIN and NPL_LP_MAIN records. Group by account type, loan branch/customer/account, PLAN_AMOUNT, payment-routing coordinates and TRANCHE_NO. Return MAX(BALANCE) and SUM(PYMT_AMOUNT) for each group, preserving its existing tranche number (possibly NULL). This branch does not require positive payment or create schedule-update markers for those rows itself.
+
+##### 3. Aggregate distributed amounts
+
+Apply the same GROUP BY and aggregate expressions to the output of DISTRIBUTE_PAYMENTS_BETWEEN_TRANCHES, and append its rows after the partner-principal group. This second branch does not exclude LP_MAIN or NPL_LP_MAIN explicitly; there is no combined deduplication across both branches. Neither grouping query specifies ordering.
+
+Both record constructors carry the grouping coordinates, max balance, plan amount, summed payment and tranche number. They do not explicitly pass ALLOCATION_TYPE, IS_PARTNER_PYMT_YN or WITH_PAYMENT_PLAN. Do not assume that all input record fields are preserved.
+
+Example: two distributed MAIN candidate allocations of 40 and 60 for the same tranche, identical account/routing/plan keys, and balances 500 and 500 become one result with PYMT_AMOUNT 100 and BALANCE 500. A different PLAN_AMOUNT or routing key creates a separate output record.
+
+##### 4. Output and limitations
+
+Return P_PAYMENT_LIST as the appended grouped collection and leave the global schedule-update array populated by the distribution helper for the orchestration layer. There is no explicit total-allocated assertion, tranche-specific filter, direct DML, COMMIT, ROLLBACK or local exception handler. The source does not establish that every requested amount is assigned.
+
+**Source reference:** current Body lines 4712–4811.
 
 **Signature**
 
@@ -597,19 +784,17 @@ procedure generate_allocated_payment_list(p_doc_no        in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_oper_type` | IN | Operation category or operation identifier. |
-| `p_loan_status` | IN | Loan status governing processing rules. |
-| `p_pym_amount` | IN | Payment amount to allocate. |
-| `p_loan_accounts` | IN | Loan-account records used or updated by processing. |
-| `p_payment_list` | OUT | Payment account collection input. |
+| `p_doc_no` | IN | Loan document passed to the standard allocator when needed and to the tranche distributor |
+| `p_tranche_no` | IN | Declared tranche selector; not used by active implementation |
+| `p_oper_type` | IN | Operation passed to standard loan-level allocator only when input list is NULL/empty |
+| `p_loan_status` | IN | Loan status passed to the tranche distributor |
+| `p_pym_amount` | IN | Requested total used by the standard allocator only when input list is NULL/empty |
+| `p_loan_accounts` | IN | Optional preselected account allocations; nonempty list used unchanged as initial input |
+| `p_payment_list` | OUT | OUT grouped partner-principal and tranche-assigned payment records |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** G_HAS_SCHEDULE_UPDATE, LOAN_API.G_LOAN_ACCOUNTS_TAB, [LOAN_API.generate_allocated_payment_list](../loan-api/api-reference.md#generate-allocated-payment-list), [distribute_payments_between_tranches](#distribute-payments-between-tranches). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 4711–4811.*
+**Errors:** No explicit wrapper validation of total or tranche selector; allocation, query and collection errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payments-and-allocation)
 
@@ -620,7 +805,74 @@ procedure generate_allocated_payment_list(p_doc_no        in varchar2,
 
 **Description**
 
-Orchestrates allocate/payment operation on tranche. Accepts IN OUT account and tranche collections, dispatches ALLOCATE or PAYMENT processing, synchronizes tranche amounts and optional schedule-update parameters, reporting which schedules require update; validates operation type and total allocation.
+Coordinates two distinct stages of tranche processing: ALLOCATE creates account and tranche output collections; PAYMENT applies plan and balance/history changes for those tranches. The surrounding KRD2204 workflow owns accounting execution; this procedure is not itself a journal-posting service.
+
+##### 1. Load operation context
+
+Capture GLBL.GETSYSDATE and initialize requested amount to NVL(P_TRN_AMOUNT,0). Load G_LOAN_INFO through GET_LOAN_INFO and G_LOAN_SCHE_INFO through the private GET_LOAN_SCHE_INFO. The initial SHORT plan-error check is commented out. Dispatch uses exact P_PROCESS values ALLOCATE and PAYMENT; any other value, including NULL, invokes R.
+
+##### 2. ALLOCATE: validate supplied account input
+
+Reset KRD2204 global context through KRD2204_0_API.INIT_GLOBAL_VARIABLES(document,TRUE) and initialize P_HAS_SCHEDULE_UPDATE to N. For a nonempty P_LOAN_ACCOUNTS collection, initialize an associative amount map for the current-status equivalents of MAIN, MAIN_TRS, INT, INT_TRS, OVD_MAIN, OVD_INT, OVD_CALC_INT, TRS_CALC_INT, PEN_MAIN, INT_VIRT and LP_MAIN.
+
+Reset the local operation amount to zero; iterate all account records with non-NULL ACC_TYPE. Reject NVL(PYMT_AMOUNT,0) < 0, accumulate the amounts and add each to its initialized map key. Missing/undeclared account types invoke R in the map-update handler. The map is not subsequently used to construct allocations or verify aggregate balances.
+
+The summed explicit input replaces the original requested total in this branch. No equality check against P_TRN_AMOUNT is made.
+
+##### 3. ALLOCATE: generate the two output collections
+
+Call GENERATE_ALLOCATED_PAYMENT_LIST with document, tranche selector, operation, current loan status, local requested total and supplied collection. Store the result in G_LOAN_ACCOUNTS. The called wrapper does not use the tranche selector in its active body.
+
+Initialize P_LOAN_TRANCHE as an empty collection and iterate the associative schedule-update keys using FIRST/NEXT. For each current G_TRANCHE_NO, query SUM(NVL(PYMT_AMOUNT,0)) from APEX_KRD2204_2_VIEW. Its supplemental balance-only rows have payment zero. For each positive tranche sum append a G_LOAN_TRANCHE_REC_TYPE containing document, tranche number, amount and that key's schedule-update marker.
+
+For PAYMENT, LP_PAYMENT, WOFF_PAYMENT and CLOSE, a Y tranche marker enables the overall P_HAS_SCHEDULE_UPDATE only when the operation is not CLOSE. In that branch test whether the requested schedule-update type identifies a LOAN_SCHEDULE_UPDATE_TYPES row with IS_RECREATE_SCHEDULE = Y; if not, replace it with the contract's default SCHEDULE_UPDATE_TYPE. The fallback is not revalidated here.
+
+If overall marker remains N, set P_SCHEDULE_UPD_TYPE to 0. Return G_LOAN_ACCOUNTS through P_LOAN_ACCOUNTS. The loop visits global marker keys rather than every distinct tranche number in the final account collection; independently retained partner-principal rows do not create keys by themselves.
+
+Illustration: a supplied MAIN allocation of 150 split into 100 due for tranche A and 50 future for tranche B can return two tranche records and overall marker Y for PAYMENT. CLOSE suppresses the overall schedule-update flag even when an individual marker is Y. The procedure has no final assertion that the tranche totals or output account sum equal the original request.
+
+##### 4. PAYMENT: determine tranche scope
+
+Assign G_LOAN_ACCOUNTS from supplied P_LOAN_ACCOUNTS. The PAYMENT branch does not call the allocation generator.
+
+| Operation | Tranche collection handling |
+|---|---|
+| CHANGE_INT, STOP_INT | Replace the collection with all document tranches whose ten stored balance buckets sum to a positive amount; zero operation amounts, marker N |
+| COURT_DECISION | Append positive-balance tranches absent from the supplied collection, with zero amount and marker N |
+| Other | Use the supplied collection |
+
+The ten-bucket sum is not NVL-normalized. COURT_DECISION relies on an initialized input collection; it does not explicitly initialize it before appending. Iterate collection indexes 1..COUNT, setting current G_TRANCHE_NO and operation amount from each record. Enter processing when that amount is positive, or for CHANGE_INT, STOP_INT or COURT_DECISION regardless of amount.
+
+##### 5. Snapshot and delegate plan modification
+
+For each matching LOAN_TRANCHE_INFO row (by tranche number, without document in this cursor), snapshot LOAN_TRANCHE_INFO. When WITH_PAYMENT_PLAN = Y, also snapshot LOAN_TRANCHE_PAYMENT_PLAN and call the private UPDATE_PAYMENT_PLAN with the operation, document, chosen update type, payment day, NVL(tranche rate,contract rate) and optional schedule parameter record.
+
+The private helper (Body lines 4812–5335) performs these active stages:
+
+1. Clear LOAN_TEMPORARY_PAYMENT_PLAN by document. Calculate remaining principal and interest from current tranche balances minus payments in APEX_KRD2204_2_VIEW; similarly calculate overdue principal when IS_PEN_CALC_ON_INT = Y. These are SUM expressions over left joins, not a separate account-level validation.
+2. For PAYMENT, LP_PAYMENT, CLOSE, DEL_FROM_NPL, WOFF_PAYMENT, STOP_INT, CHANGE_INT and COURT_DECISION, copy the selected tranche's existing plan into temporary rows (initial copied grace flags N), and delegate settlement to KRD2204_0_API.DO_SCHEDULE_ALLIGNMENT for every projected plan-enabled account record.
+3. For CHANGE_INT/STOP_INT/COURT_DECISION before maturity when schedule is noneditable, or PAYMENT/WOFF_PAYMENT with update type 1 or 2, reconstruct a plan-generation request. Use current future annuity as maximum; type 2 sets it as explicit annuity and calls M# for a STANDART schedule. CHANGE_INT uses the provided new rate. Determine first payment dates via GET_PYM_STARTDATE and last date from current plan. ON_DUE_DAY zeroes the rate, can zero future remaining interest and deducts earlier open MAIN installments from offer amount. Call LOAN_API.CREATE_SCHEDULE, delete temporary rows from the first generated date onward, insert paid prepayment rows for PYMT_AMOUNT > PLAN_AMOUNT, and append generated mapped MAIN/INT installments.
+4. For PAYMENT, LP_PAYMENT and WOFF_PAYMENT with update type 3 or 4 and BY_RATIO, delegate interest recalculation for positive MAIN payment rows using remaining principal/interest/overdue amounts. For ON_DUE_DAY the code changes the contract global FAIZ_ORAN to zero but passes P_INT_RATIO to the delegate.
+5. For WOFF/UN_WOFF, map open plan account types into WOFF/NORM, retain paid portions as closed rows in old account types and insert unpaid portions in target types. A supplementary zero-row insert omits tranche number from its column list; the final copy assigns current G_TRANCHE_NO.
+6. For payment/closure-related operations, if SUM(balance - payment) from the projected view equals zero, close open temporary rows by setting payment amount to paid. Finally delete the actual document/current-tranche plan and insert the document's temporary rows with the current tranche number, then clear those temporary rows.
+
+Some temporary queries and mutations operate by document only, and the generation source is not restricted by document. Unhandled operation codes are not explicitly rejected by the private helper before its final replacement statements. Detailed delegated schedule alignment/recalculation semantics and temporary object isolation must be verified in the target schema.
+
+##### 6. PAYMENT: calculate signed tranche deltas
+
+Invoke private APEX_KRD2204_2_PIVOT_VIEW(FALSE) (Body lines 2766–2831). Initialize ten balance fields to zero; iterate the prepared account collection for current tranche (or all when current selector NULL), map types back to NORM, and calculate 0 - NVL(PYMT_AMOUNT,0) in FALSE mode. Assign each result to its matching bucket, not an additive accumulation. If multiple rows map to the same bucket, a later assignment replaces the previous one. Unknown mapped types invoke R.
+
+Except for WOFF, call CREATE_TRANCHE_HISTORY with I, the current logical date, operation/FID/document/tranche, ten signed deltas and P_NULL_CALC_ACCESS = Y. This updates live tranche balances and closes residuals for nonzero principal movements. WOFF skips this history call; the pivot is still evaluated.
+
+Example: one MAIN payment of 100 and one INT payment of 10 map to deltas -100 and -10, assuming unique mapped buckets. With stored balances 500 and 20, history application yields 400 and 10. This illustration is not an executed journal test.
+
+##### 7. Cleanup, errors and transaction ownership
+
+On normal completion clear G_LOAN_ACCOUNTS, delete G_HAS_SCHEDULE_UPDATE entries and clear G_TRANCHE_NO. The outer exception handler performs the same cleanup and re-raises. G_LOAN_INFO and G_LOAN_SCHE_INFO are not cleared here. PAYMENT does not initialize the overall OUT schedule-update flag as ALLOCATE does.
+
+No explicit COMMIT, ROLLBACK, journal posting, final plan control or complete-total validation is present in this wrapper. PAYMENT is a mutating stage even when a special operation has zero amount. Snapshot, plan replacement and history operations depend on the caller's transaction; the schedule generator's autonomous log can survive rollback. ALLOCATE is not evidence that PAYMENT or posting will succeed.
+
+**Source reference:** current Body lines 5336–5565; private UPDATE_PAYMENT_PLAN lines 4812–5335 and APEX_KRD2204_2_PIVOT_VIEW lines 2766–2831.
 
 **Signature**
 
@@ -642,23 +894,21 @@ procedure do_tranche_operation(p_oper_type           in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation category or operation identifier. |
-| `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_trn_amount` | IN | Operation amount. |
-| `p_schedule_upd_type` | IN OUT | Schedule update type, which may be modified. |
-| `p_has_schedule_update` | OUT | Outputs whether a schedule update is required. |
-| `p_loan_accounts` | IN OUT | Loan-account records used or updated by processing. |
-| `p_loan_tranche` | IN OUT | Tranche collection updated by the operation. |
-| `p_process` | IN | Processing stage (default ALLOCATE). |
-| `p_schedule_parametrs` | IN | Schedule generation settings passed to the tranche operation; optional CREATE_SCHEDULE_PARAMETRS row. |
+| `p_oper_type` | IN | Operation code controlling schedule update and PAYMENT branches |
+| `p_tx_fid` | IN | Operation FID used in PAYMENT snapshots/history |
+| `p_doc_no` | IN | Exact tranche-enabled document for operation context |
+| `p_tranche_no` | IN | Forwarded to allocation wrapper, which does not use it as a filter |
+| `p_trn_amount` | IN | Initial request; replaced by sum of supplied typed account payments in ALLOCATE |
+| `p_schedule_upd_type` | IN OUT | IN OUT; validated/fallback in ALLOCATE, set zero when no overall update; consumed by PAYMENT plan helper |
+| `p_has_schedule_update` | OUT | OUT overall Y/N set in ALLOCATE; PAYMENT does not explicitly assign it |
+| `p_loan_accounts` | IN OUT | IN OUT account allocation input/result in ALLOCATE; supplied collection used by PAYMENT |
+| `p_loan_tranche` | IN OUT | IN OUT generated tranche totals in ALLOCATE; supplied or special-operation-extended collection in PAYMENT |
+| `p_process` | IN | Exact ALLOCATE (default) or PAYMENT stage |
+| `p_schedule_parametrs` | IN | Optional generation record forwarded to private plan helper; CHANGE_INT reads its INT_RATIO |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD2204_0_API, LOAN_SCHEDULE_UPDATE_TYPES, LOAN_TRANCHE_INFO, LOAN_TRANCHE_PAYMENT_PLAN, LOAN_TEMPORARY_PAYMENT_PLAN, ODEME_PLAN_TMP, LOAN_ACC_TYPES_PR, LOAN_REPORT_API, LOAN_API; [get_loan_info](#get-loan-info), [generate_allocated_payment_list](#generate-allocated-payment-list), [apex_krd2204_2_view](#apex-krd2204-2-view), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history), [get_Annuity_Amount](#get-annuity-amount). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 5335–5565.*
+**Errors:** Negative typed input allocation, undeclared account mapping or invalid process invokes R; private/delegated failures propagate; outer handler clears allocation globals and re-raises. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payments-and-allocation)
 
