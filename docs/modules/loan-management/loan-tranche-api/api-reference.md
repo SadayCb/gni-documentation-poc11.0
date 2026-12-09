@@ -288,7 +288,35 @@ procedure do_payment_plan_conversion(p_date   date default glbl.getsysdate,
 
 **Description**
 
-Returns the outstanding due amount for one loan or tranche as of the requested date. The query joins `LOAN_TRANCHE_PAYMENT_PLAN` to `LOAN_ACC_TYPES_PR` and includes only account types configured with `HAS_PAYMENT_PLAN_YN = 'Y'`, open plan rows (`IS_CLOSED = 'N'`) and `PLAN_DATE <= p_date`. Tranche and account-type inputs are optional filters. It sums `NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0)` and returns `GREATEST(0, amount)`, so a negative aggregate is returned as zero.
+Returns the nonnegative aggregate of unpaid, open tranche-plan installments through an inclusive reference date. The active query uses explicit JOIN and optional OR filters; the earlier NVL-based query is commented out.
+
+##### 1. Document and configuration
+
+Read LOAN_TRANCHE_PAYMENT_PLAN A joined to LOAN_ACC_TYPES_PR P by ACC_TYPE with P.HAS_PAYMENT_PLAN_YN = Y. Require A.DOC_NO = P_DOC_NO and A.IS_CLOSED = N. No contract-status, account-balance or grace-payment predicate appears in this query.
+
+##### 2. Optional selectors and date cutoff
+
+| Parameter | Behavior |
+|---|---|
+| P_TRANCHE_NO non-NULL | Exact tranche equality |
+| P_TRANCHE_NO NULL | No tranche restriction |
+| P_ACC_TYPE non-NULL | Exact account-type equality |
+| P_ACC_TYPE NULL | No account-type restriction beyond the join |
+| P_DATE | Include PLAN_DATE <= P_DATE; defaults to GLBL.GETSYSDATE |
+
+The active OR predicates differ from equality-to-NVL when a stored tranche identifier is NULL. The literal ALL is not a wildcard for the account selector. Passing NULL as the document or date does not broaden that filter.
+
+##### 3. Amount calculation
+
+For every qualifying row, compute NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0), sum the values, default an empty sum to zero, then return GREATEST(0,total). Individual negative rows are not independently clamped.
+
+For example, assume two open MAIN rows for tranche 1 have 100 and 50 unpaid, and one open MAIN row for tranche 2 has 70 unpaid, all before the cutoff. Tranche 1 returns 150, while NULL tranche returns 220. A future or closed row is excluded. This is a hypothetical arithmetic example.
+
+##### 4. Relationship and side effects
+
+LOAN_API.GET_PLAN_PAYMENT_AMOUNT delegates here with P_TRANCHE_NO = NULL when the contract's tranche flag is Y. The standard and tranche tables are distinct. This query returns scheduled outstanding debt, not an accounting balance or executed collection. No direct DML, COMMIT, ROLLBACK or local exception handler.
+
+**Source reference:** supplied LOAN_TRANCHE_API Body, lines 4472–4506 (October 2026 source baseline).
 
 **Signature**
 
@@ -304,16 +332,16 @@ function get_plan_payment_amount(p_doc_no     in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_acc_type` | IN | Account type filter or target account classification. |
+| `p_doc_no` | IN | Exact loan document number |
+| `p_tranche_no` | IN | Exact tranche number; explicitly NULL selects all qualifying tranches |
+| `p_date` | IN | Inclusive plan-date cutoff, default logical date |
+| `p_acc_type` | IN | Exact account type; NULL permits all configured plan-enabled types |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** NUMBER: nonnegative aggregate outstanding amount, zero when no rows qualify.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, GLBL.GETSYSDATE; [LOAN_API standard/delegating accessor](../loan-api/api-reference.md#get-plan-payment-amount). See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 4472–4506.*
+**Errors:** No explicit business error; SQL failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-schedules)
 
@@ -615,7 +643,54 @@ Classifies overdue positions and applies overdue/transit corrections.
 
 **Description**
 
-First rejects negative current and overdue balances. For `WOFF`, it removes the threshold and uses the payment day as the period. At or after maturity the threshold becomes zero; an existing overdue position also replaces the configured period with the payment day. `calculate_date` determines the effective date. The subsequent CASE returns `OVERDUE` only for eligible non-overdue account groups whose due date has passed and amount exceeds the threshold; otherwise qualifying account groups can return `TRANSIT` according to the grace-in-transit flag, calculated date, and balance threshold; it may return NULL.
+Classifies a tranche-related outstanding amount as OVERDUE, TRANSIT or no operation. The function evaluates supplied balances, maturity, grace-period configuration and account group; it does not move balances or update the plan.
+
+##### 1. Balance validation
+
+Reject NVL(P_OVD_BALANCE,0) < 0 and P_BALANCE < 0 through R. A NULL overdue balance is treated as zero for these validation and configuration branches, but the later classification uses the original P_BALANCE + P_OVD_BALANCE expression. A NULL operand can therefore prevent amount-dependent predicates from matching.
+
+##### 2. Effective threshold and period
+
+Initialize the threshold from P_OVERDUE_MIN_AMOUNT and period type from P_OVERDUE_TYPE. Apply the following priority:
+
+| Condition | Effective threshold | Effective period type |
+|---|---|---|
+| Loan status WOFF | 0 | TO_CHAR(P_PYMT_DAY) |
+| At/after maturity, no existing overdue balance | 0 | Original configured type |
+| At/after maturity, positive overdue balance | 0 | TO_CHAR(P_PYMT_DAY) |
+| Positive overdue balance before maturity | Original threshold | TO_CHAR(P_PYMT_DAY) |
+| Otherwise | Original threshold | Original configured type |
+
+The maturity comparison is inclusive. Existing overdue balance switches the date rule to the payment-day type, while maturity removes the amount threshold.
+
+##### 3. Calculate transition date
+
+Call [calculate_date](#calculate-date) with the effective period type, P_PLAN_DATE as transaction date, supplied grace end, loan maturity, payment day and P_CONFIGURE_DATE = NONE. The resulting date is used for the comparison against P_DATE. The exact working-date rules belong to that helper; the classifier does not independently add a fixed number of grace days.
+
+##### 4. Classification priority
+
+Let D be the calculated date, B = P_BALANCE + P_OVD_BALANCE, and T the effective threshold.
+
+| Priority | Condition | Result |
+|---:|---|---|
+| 1 | OVD_MAIN group, penalty-on-interest Y, loan maturity strictly after processing date | NULL |
+| 2 | Group is neither OVD_MAIN nor OVD_INT, D <= processing date, B > T | OVERDUE |
+| 3 | Eligible transit group and either D > processing date or B BETWEEN 0.01 AND T | TRANSIT |
+| Otherwise | No preceding match | NULL |
+
+For priority 3, eligible means either grace-in-transit Y and group not in MAIN_TRS/INT_TRS, or grace-in-transit N and group not in MAIN/INT. These are exclusion lists, not positive account-group whitelists. No explicit check rejects other flag values. The CASE chooses its first matching condition.
+
+##### 5. Illustrative scenarios
+
+Assume MAIN, no earlier overdue amount, effective threshold 20 and an effective calculated date on or before the processing date. An outstanding amount of 25 yields OVERDUE. An amount of 20 does not exceed the threshold; it can yield TRANSIT when grace-in-transit is Y. With a future effective date, the transit branch can match without a positive balance test, provided the account-group condition matches and no preceding branch applies.
+
+These examples fix the result of CALCULATE_DATE for illustration and are not executed Oracle tests.
+
+##### 6. Effects and error boundary
+
+Returns the operation code or NULL. No direct DML, journal operation, COMMIT or ROLLBACK occurs. The caller prepares a queue and performs any later posting. Negative balances invoke R; errors from the delegated date calculation propagate without a local handler.
+
+**Source reference:** supplied LOAN_TRANCHE_API Body, lines 12–104 (October 2026 source baseline).
 
 **Signature**
 
@@ -640,25 +715,25 @@ function get_ovd_trs_oper_type(p_date               in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_acc_type_group` | IN | Logical account group for overdue/transit classification. |
-| `p_plan_date` | IN | Payment plan due date. |
-| `p_balance` | IN | Current amount being classified. |
-| `p_overdue_min_amount` | IN | Minimum overdue threshold. |
-| `p_ovd_balance` | IN | Existing overdue amount. |
-| `p_loan_end_date` | IN | Loan maturity date. |
-| `p_grace_end_date` | IN | End of grace period. |
-| `p_pymt_day` | IN | Configured payment day. |
-| `p_overdue_type` | IN | Configured overdue date period type. |
-| `p_loan_status` | IN | Loan status governing processing rules. |
-| `p_is_pen_calc_on_int` | IN | Penalty-on-interest configuration flag. |
-| `p_is_grace_applied_in_trs_acc` | IN | Grace-in-transit-account configuration flag. |
+| `p_date` | IN | Processing date compared against maturity and calculated transition date |
+| `p_acc_type_group` | IN | Account group used in priority-ordered overdue and transit predicates |
+| `p_plan_date` | IN | Scheduled installment date passed as transaction date to CALCULATE_DATE |
+| `p_balance` | IN | Current outstanding amount; negative values invoke R |
+| `p_overdue_min_amount` | IN | Initial overdue threshold, overridden to zero for WOFF or matured loans |
+| `p_ovd_balance` | IN | Existing overdue amount; positive balance switches period rule; negative values invoke R |
+| `p_loan_end_date` | IN | Maturity; inclusive boundary for threshold reset |
+| `p_grace_end_date` | IN | Grace end date forwarded to date helper |
+| `p_pymt_day` | IN | Payment-day period type used in WOFF/existing-overdue branches |
+| `p_overdue_type` | IN | Original configured period type |
+| `p_loan_status` | IN | Loan status; WOFF overrides threshold and period |
+| `p_is_pen_calc_on_int` | IN | Y suppresses OVD_MAIN classification before maturity |
+| `p_is_grace_applied_in_trs_acc` | IN | Y/N determines transit account-group eligibility |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** VARCHAR2: OVERDUE, TRANSIT or NULL.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** [calculate_date](#calculate-date), LOAN_OVERDUE_TRANSIT_QUEUE and LOAN_TRANCHE_PERIODS column types, R. See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 12–104.*
+**Errors:** Negative current or overdue balance invokes R; delegated date-calculation errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-overdue-and-transit)
 
