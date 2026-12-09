@@ -620,9 +620,61 @@ Function get_offer_id(p_branch_id In Number Default Glbl.Getsube,
 
 **Description**
 
-Creates or links the loan-related bank accounts required for the specified document and operation type. The procedure retrieves the loan's offer and facility details together with account-type mappings, product settings and account creation parameters to identify the required accounts.
+Creates configured loan-related accounts for a specific business operation, then synchronizes legacy account-reference fields in the facility and contract records with the LOAN_ACCOUNTS view.
 
-The account-selection cursors evaluate configuration applicable to the requested operation and loan characteristics; conditional creation rules determine whether a particular account should be generated. Existing loan account references and relevant account settings are checked before new accounts are requested from the supporting account service. The procedure applies generated account identifiers to the corresponding loan or facility records as appropriate and returns the created-account collection through `P_CREATED_ACC`. Not every configured account type necessarily results in a new account for every operation.
+##### 1. Contract, facility and accounting dimensions
+
+Load one KRD_TEKLIF_DETAY row and one KRD_TESIS row by SENED_NO. Both lookup handlers report an error referencing KRD_TEKLIF_DETAY. Determine contract duration through GLBL_TARIH.DAYSBETWEEN(SOZLESME_TAR,BITME_TAR), obtain customer classification through GLBL_NAME.GET_CUSTOMER_NOVU_CODE and select one SP_FAIZ_GUN_TANIM_PR record where URUN_KSA contains KRD and duration lies inclusively between FAIZ_GUN_ILK and FAIZ_GUN_SON. Use NVL(GROUPED_PERIOD_ID,FID) as the matrix period. Missing/ambiguous period configuration invokes R with the duration and message GNI_2201_1_NOFTERMT.
+
+##### 2. Select and evaluate account configurations
+
+Read LOAN_ACC_TYPES_PR where ACC_TYPE equals NVL(P_ACC_TYPE,ACC_TYPE) and IN_LIST(CREATION_OPER_TYPE) contains P_OPER_TYPE. Process in CREATION_SEQUENCE_ID order. OVD_MAIN, OVD_INT and PEN account groups select matrix base OVD_MAIN; other groups select MAIN.
+
+For every candidate, execute its configured CREATION_CONDITION in dynamic PL/SQL, defaulting NULL to 1=1. The block receives the contract record as LP, facility as LT, transaction FID as L_TX_FID and account type as L_ACC_TYPE through binds. It returns Y if the condition is true and N otherwise. Condition failure invokes R; false/NULL conditions skip account creation. A missing candidate set does not raise the commented-out no-configuration error.
+
+##### 3. Resolve GL balance account and currency
+
+If CURRENCY_SOURCE = LOCAL, use currency ID 1; otherwise use the contract's DOVIZ_KOD_LP. Call GET_GL_ACC_FROM_MATRIX with product code, customer type, period, resolved currency, base type and account type. This call passes explicit dimensions, not P_LOAN_DOC_NO. NULL returned balance account invokes R. Read its ACTIVE classification through GET_GL_ACC_ACTIVE_PASSIVE.
+
+##### 4. Open the account with configured rates
+
+Call GET_NEW_ACC with contract branch and customer, resolved balance account, currency, product, period, document, account type, transaction FID and description from ACC_TYPE_DESC. Pass the contract's current KREDI_HESAP_NO as the main-account link; detail code and commission interest rate are NULL.
+
+| Account group / GL classification | Credit rate | Debit rate |
+|---|---|---|
+| MAIN or OVD_MAIN, P | FAIZ_ORAN | NULL |
+| MAIN or OVD_MAIN, A | NULL | FAIZ_ORAN |
+| Other combinations | NULL | NULL |
+
+For example, an eligible MAIN group account classified A on a contract with annual interest 12 receives debit rate 12 and no explicit credit rate. The routine itself does not calculate or post interest.
+
+Append a record containing branch, customer, returned account number and account type to the output collection. Other fields of G_LOAN_ACCOUNTS_REC_TYPE are not populated by this method.
+
+##### 5. Synchronize loan references
+
+Only when at least one account was created, iterate LOAN_ACCOUNTS rows for the document. Update KRD_TESIS with corresponding account references: principal, interest, overdue principal/interest, calculated overdue and penalty interest, collection accounts, frozen accounts, transit accounts, partner payment, NPL variants, virtual interest and commission. Examples of exact mappings:
+
+| KRD_TESIS target | LOAN_ACCOUNTS source |
+|---|---|
+| KREDI_HESAP_NO | MAIN_ACC |
+| FAIZ_HESAP_NO | INT_ACC |
+| TAKIP_HESAP_NO | OVD_MAIN_ACC |
+| TAKIP_AFAIZ_HESAP_NO | OVD_INT_ACC |
+| TAKIP_HFAIZ_HESAP_NO | OVD_CALC_INT_ACC |
+| CERIME_HESAP_NO | PEN_MAIN_ACC |
+| KREDI_HESAP_NO_TRS | MAIN_TRS_ACC |
+| FAIZ_HESAP_NO_TRS | INT_TRS_ACC |
+| NPL_KR_HESAP_NO | NPL_MAIN_ACC |
+| FAIZ_HESAP_NO_VIRT | INT_VIRT_ACC |
+| KOM_HESAP_NO | COM_ACC |
+
+The full UPDATE assigns all listed source fields directly, including NULLs. KRD_TEKLIF_DETAY.KREDI_HESAP_NO and LIMIT_HESAP_NO are also assigned from MAIN_ACC and LIM_ACC. Each update uses the document as predicate; there is no affected-row check. The code does not refresh the original L_INFO record inside the creation loop after creating MAIN.
+
+##### 6. Output, failure and transaction scope
+
+Assign the initialized collection to P_CREATED_ACC at completion (empty if no account is created). Per-candidate exceptions are reported with account type, product, customer type, period, currency, SQLERRM and error backtrace. No explicit COMMIT or ROLLBACK. Account creation is delegated to GET_NEW_ACC and the facility/contract updates are direct DML; the caller manages their consistency.
+
+**Source reference:** supplied Body lines 4737–4948; Specification lines 329–333.
 
 **Signature**
 
@@ -639,14 +691,14 @@ procedure create_account(p_doc_no      in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_oper_type` | IN | Operation type selector |
-| `p_acc_type` | IN | Loan account type |
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_created_acc` | OUT | g_loan_accounts_tab value populated by the operation |
+| `p_oper_type` | IN | Operation code matched against each account type's CREATION_OPER_TYPE list |
+| `p_acc_type` | IN | Optional exact account type; NULL allows all matching configured types |
+| `p_tx_fid` | IN | Transaction context passed to condition evaluation and account creation |
+| `p_created_acc` | OUT | Collection of created account records with branch, customer, account and type |
 
-**Dependencies:** `GLBL_TARIH`, `GLBL_NAME`, `GNI_MESSAGE` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_TESIS, SP_FAIZ_GUN_TANIM_PR, LOAN_ACC_TYPES_PR, LOAN_ACCOUNTS, GLBL_TARIH, GLBL_NAME, GNI_MESSAGE, DBMS_UTILITY; [get_gl_acc_from_matrix](#get-gl-acc-from-matrix), [get_new_acc](#get-new-acc). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Contract/facility/period lookup, condition failure, missing matrix account and account-creation exceptions invoke R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1043,8 +1095,46 @@ function get_account_feature(p_branch_no   number,
 
 **Description**
 
-Creates a new bank account for the supplied branch, customer, account configuration and loan. The function passes currency, account type, interest rates, product and loan-document details to account services, and returns the new account identifier. The optional parameters influence how the created account is configured and linked.
+Validates a loan account type and requests a new customer subaccount from the banking account service. It is a state-changing function, despite returning a scalar number.
 
+##### 1. Validate account type against balance classification
+
+Select exactly one LOAN_ACC_TYPES_PR row matching P_LOAN_ACC_TYPE and either ACC_BALANCE_TYPE = ALL or the classification derived from the first character of P_BALANCE_ACC. A leading 9 maps to OFF; any other value (including a NULL first character) maps to ON. This is the source's classification rule, not a general GL numbering standard.
+
+For example, a configured OFF type can pass for a balance account starting with 9; it cannot pass for one starting with 1 unless the configuration instead allows ALL. Lookup failure invokes R with message GNI_SYSTEM_DUZGUN_DEYIL and the account type/balance account.
+
+##### 2. Duplicate loan account prevention
+
+Read CS_ACCOUNT for the same P_LOAN_DOC_NO and resolved ACC_TYPE. For each matching row invoke R with GNI_SYSTEM_OPEN_NEW_ACC. No branch, customer, currency, tranche or closed-account filter is applied; an existing closed account of the same type also matches. This is a precreation check, not an explicit locking or uniqueness guarantee under concurrent requests.
+
+##### 3. Delegate creation
+
+Call GLBL_HESAP.YENI_M2_HESAPNO with the following mappings:
+
+| Input | Account-service argument |
+|---|---|
+| P_BRANCH_NO | SUBEKOD |
+| P_CUSTOMER_NO | MUSTERINO |
+| P_BALANCE_ACC | HESAPTURUNO |
+| P_DETAIL_CODE | DETAYKOD |
+| P_CCY_ID | DOVIZKOD |
+| P_MAIN_ACC | ANAEKNO |
+| P_CR_INT_RATE | A_FORAN |
+| P_DR_INT_RATE | B_FORAN |
+| P_COM_INT_RATE | K_FORAN |
+| P_PRODUCT_CODE | PRODUCT_KOD |
+| P_PERIOD_ID | PERIOD_ID |
+| P_LOAN_DOC_NO | P_LOAN_DOC_NO |
+| Resolved account type | P_ACC_TYPE |
+| P_TX_FID | P_TX_FID |
+
+P_ACC_DESCRIPTION is used in the exception message only; it is not forwarded as an account-creation argument. Return the number supplied by the service without a separate NULL or positivity check.
+
+##### 4. Error handling and effects
+
+Exceptions from the account service invoke R with GNI_SYSTEM_OPEN_NEW_ACC_BALANCE, description, GL balance account and SQLERRM. No explicit COMMIT, ROLLBACK or direct account INSERT occurs in this wrapper; actual account creation and its transaction behavior belong to the service. The function does not reuse an existing account identifier on duplicate detection.
+
+**Source reference:** supplied Body lines 3854–3921; Specification lines 343–357.
 
 **Signature**
 
@@ -1072,25 +1162,25 @@ function get_new_acc(p_branch_no       in number,
 |---|---|---|
 | `p_branch_no` | IN | Branch identifier |
 | `p_customer_no` | IN | Customer identifier |
-| `p_balance_acc` | IN | Supplied `p_balance_acc` input (varchar2) |
-| `p_detail_code` | IN | Supplied `p_detail_code` input (varchar2) |
-| `p_ccy_id` | IN | Supplied `p_ccy_id` input (number) |
-| `p_main_acc` | IN | Supplied `p_main_acc` input (number) |
-| `p_cr_int_rate` | IN | Supplied `p_cr_int_rate` input (number) |
-| `p_dr_int_rate` | IN | Supplied `p_dr_int_rate` input (number) |
-| `p_com_int_rate` | IN | Supplied `p_com_int_rate` input (number) |
-| `p_product_code` | IN | Supplied `p_product_code` input (number) |
-| `p_period_id` | IN | Supplied `p_period_id` input (number) |
-| `p_acc_description` | IN | Supplied `p_acc_description` input (varchar2) |
-| `p_loan_doc_no` | IN | Supplied `p_loan_doc_no` input (varchar2) |
-| `p_loan_acc_type` | IN | Supplied `p_loan_acc_type` input (varchar2) |
-| `p_tx_fid` | IN | Transaction identifier |
+| `p_balance_acc` | IN | GL balance account; first character determines ON/OFF compatibility |
+| `p_detail_code` | IN | Optional-detail value forwarded as DETAYKOD (explicit argument required) |
+| `p_ccy_id` | IN | Currency identifier forwarded to account service |
+| `p_main_acc` | IN | Optional main-account subnumber linkage |
+| `p_cr_int_rate` | IN | Credit interest rate |
+| `p_dr_int_rate` | IN | Debit interest rate |
+| `p_com_int_rate` | IN | Commission interest rate |
+| `p_product_code` | IN | Product identifier/code passed as PRODUCT_KOD |
+| `p_period_id` | IN | Accounting period classification |
+| `p_acc_description` | IN | Description used in account-creation error message |
+| `p_loan_doc_no` | IN | Loan document used in duplicate check and account linkage |
+| `p_loan_acc_type` | IN | Configured loan account type validated before creation |
+| `p_tx_fid` | IN | Transaction context passed to account service |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER new account identifier returned by GLBL_HESAP.YENI_M2_HESAPNO.
 
-**Dependencies:** `GNI_MESSAGE`, `GLBL_HESAP` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_ACC_TYPES_PR, CS_ACCOUNT, GNI_MESSAGE, GLBL_HESAP.YENI_M2_HESAPNO. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Incompatible/missing account type, existing same-type account and service failures invoke R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1561,8 +1651,44 @@ function get_plan_payment_amount(p_doc_no   in varchar2,
 
 **Description**
 
-Recalculates interest installments for a specified loan and account type using the principal amount, interest ratio and interest calculation convention. It updates corresponding plan rows under the requested schedule update mode, which must be `3` or `4`. The procedure adjusts the interest payment schedule rather than generating a new loan contract.
+Recalculates future standard loan interest installments against a supplied remaining principal amount and interest rate. It also updates remaining principal and schedule-update indicators. The code uses fixed MAIN and INT account types, not the account type parameter as a selection criterion.
 
+##### 1. Preconditions and principal schedule selection
+
+The supported schedule-update modes are 3 and 4. The validation condition also includes LENGTH(P_ACC_TYPE) = -1, which cannot be true for an ordinary VARCHAR2 length. The NOT IN check does not explicitly reject NULL mode. No positive-principal, rate or convention validation is performed locally.
+
+Read future MAIN rows of LOAN_PAYMENT_PLAN for the document where PLAN_DATE > GLBL.GETSYSDATE and SCHE_UPD_TYPE is in 0,1,2,3,4. There is no IS_CLOSED or grace-payment filter. Order by PLAN_DATE and derive the preceding selected date through LAG, defaulting to the logical business date. Outstanding principal per row is NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0). The initial working principal is P_MAIN_AMOUNT.
+
+##### 2. Calculate period interest
+
+For each selected principal installment, calculate:
+
+`Interest = ROUND(remaining principal × (P_INT_RATIO / 100) × day-count fraction, 2)`
+
+Use GLBL_FAIZ.DAY_COUNT_BASIS_NEW with the previous selected date, current plan date and P_INT_CALC_TYPE. The remaining principal is reduced only after calculating the period's interest.
+
+##### 3. Schedule-update modes
+
+| Mode | Zero outstanding principal installment | Nonzero outstanding principal installment |
+|---|---|---|
+| 3 | Add period interest to carry accumulator; set installment interest to zero | Add accumulated interest to current period amount; reset accumulator |
+| 4 | Use calculated period interest directly | Use calculated period interest directly |
+
+Mode 3 bases this behavior on outstanding principal equal to zero, not IS_GRACE_PAYMENT. If the final selected row is zero and no later nonzero row exists, the accumulated amount is not separately settled at loop exit.
+
+Illustration: assume initial principal 1,000, annual rate 12%, day-count fraction 1/12 each period and outstanding principal installments 0, 400, 600. Calculated period interest before mode adjustment is 10, 10, 6. Mode 3 schedules 0, 20, 6; mode 4 schedules 10, 10, 6. Remaining principal after each period is 1,000, 600, 0. These are hypothetical inputs, not runtime test results.
+
+##### 4. Update the existing schedule
+
+Subtract the outstanding principal installment from the working remaining principal without clamping. Update every INT row matching document/date with new PAYMENT_AMOUNT, IS_CLOSED = N, PAID_AMOUNT = 0, REMAIN_AMOUNT = updated principal and SCHE_UPD_TYPE = requested mode. This can reset an existing paid amount on a future interest row.
+
+Then update the selected MAIN row by FID with REMAIN_AMOUNT and SCHE_UPD_TYPE only. No new rows are inserted when an INT installment is missing, no row-count check is made, and P_ACC_TYPE does not alter either target type. Multiple matching INT rows on the same date receive the same amount.
+
+##### 5. Transaction control and scope
+
+Direct UPDATE operations are performed without explicit snapshot logging, COMMIT, ROLLBACK, or exception handling in this method. It neither recalculates the principal payment amounts nor posts journals. The caller must supply a consistent remaining principal and handle any necessary history and transaction boundaries.
+
+**Source reference:** supplied Body lines 5181–5238; Specification lines 335–340.
 
 **Signature**
 
@@ -1580,15 +1706,15 @@ procedure recalculate_int_payment_plan(p_doc_no               in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_acc_type` | IN | Loan account type |
-| `p_main_amount` | IN | Supplied `p_main_amount` input (number) |
-| `p_INT_RATIO` | IN | Supplied `p_INT_RATIO` input (number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_schedule_update_type` | IN | Supplied `p_schedule_update_type` input (number) |
+| `p_acc_type` | IN | Declared account-type input; not used to select the hardcoded MAIN/INT rows |
+| `p_main_amount` | IN | Initial remaining principal before first future installment |
+| `p_INT_RATIO` | IN | Interest rate divided by 100 in the period formula |
+| `p_int_calc_type` | IN | Day-count basis passed to GLBL_FAIZ.DAY_COUNT_BASIS_NEW |
+| `p_schedule_update_type` | IN | 3 carries interest over zero-outstanding-principal rows; 4 assigns period interest directly |
 
-**Dependencies:** `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL.GETSYSDATE, GLBL_FAIZ.DAY_COUNT_BASIS_NEW, LOAN_PAYMENT_PLAN. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Unsupported non-NULL mode invokes R; SQL and calculation errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -4504,8 +4630,49 @@ function get_new_ov_cont_no(p_branch_no in number,
 
 **Description**
 
-Creates or restores transaction-specific snapshots for supported loan tables. In `LOGGING` mode it records the relevant table data against the loan document and transaction identifier; in `RESTORING` mode it applies stored log information to restore data. Only the explicitly supported tables and the `LOGGING`/`RESTORING` modes are accepted.
+Captures before-change snapshots of supported loan tables and restores them during operation reversal. It combines persistent snapshot DML with the package's in-memory audit metadata.
 
+##### 1. Preconditions and workspace registration
+
+P_TX_FID and P_DOC_NO must not be NULL. Supported operation codes are LOGGING and RESTORING (exact values). The NOT IN test does not explicitly reject NULL. LOGGING requires G_ADDITIONAL_INFO_STATE to be CLEAR or INIT; otherwise the state is reset to NULL and R is invoked. The table name is then registered at G_TABLE_LOGS(G_TABLE_LOGS.COUNT), before the table-specific branch. This routine does not change the state to INIT.
+
+RESTORING does not perform the logging-state check or register a new snapshot.
+
+##### 2. Snapshot and restoration routing
+
+| Source table | Snapshot table | LOGGING removes previous snapshot by | RESTORING selects snapshot by |
+|---|---|---|---|
+| LOAN_PAYMENT_PLAN | LOAN_PAYMENT_PLAN_LOG | TX_FID | TX_FID |
+| LOAN_FLOW_RATIO_INFO | LOAN_FLOW_RATIO_INFO_LOG | TX_FID | TX_FID |
+| LOAN_STOP_RATIO_INFO | LOAN_STOP_RATIO_INFO_LOG | TX_FID | TX_FID |
+| LOAN_CATEGORY | LOAN_CATEGORY_TEMP | DOC_NO | DOC_NO and OP_TX_FID |
+| KRD_KOM_PLAN_DETAY | KRD_KOM_PLAN_DETAY_LOG | LOG_TX_FID | SENED_NO and LOG_TX_FID |
+
+The first three snapshot inserts copy all rows for the document with the supplied transaction FID prepended. The commission branch similarly copies all columns for SENED_NO with LOG_TX_FID prepended. Category logging instead copies explicitly listed fields, replacing OP_TX_FID with the current transaction FID.
+
+##### 3. Restoration semantics by table
+
+Every restoring branch deletes current rows for the supplied document before reinserting the snapshot. The first three branches filter the snapshot by FID alone, not additionally by document. Accordingly the transaction-to-document association must be correct.
+
+- LOAN_PAYMENT_PLAN restores document, dates, account type, scheduled/paid/remaining amounts, closed status, schedule-update type and grace flag. PAID_AMOUNT is normalized through NVL(...,0); FID is not explicitly restored.
+- LOAN_FLOW_RATIO_INFO restores FK_ID, dates, interest/penalty ratios and document; FID is not explicitly inserted.
+- LOAN_STOP_RATIO_INFO restores document, date interval, account group and calculation-in-stop flag.
+- LOAN_CATEGORY restores category/subcategory, FK_ID, dates, operation and decision, using the reversal FID as OP_TX_FID. FID is not explicitly restored.
+- KRD_KOM_PLAN_DETAY restores the explicitly listed commission schedule fields, including original FID and TX_FID.
+
+The explicit target-column lists are not necessarily full-row identity restoration. Defaults, triggers and omitted fields depend on the database schema.
+
+##### 4. Operational example and scope
+
+Suppose an operation logs two existing payment-plan rows under one FID, then replaces the schedule with three rows. Restoring with that document and FID deletes the three current rows and reinserts the two saved rows. If no snapshot exists, the delete still executes and the INSERT SELECT inserts nothing. There is no explicit snapshot-existence or affected-row check.
+
+Repeated logging of the same table/FID replaces the previous snapshot, rather than preserving a series of intermediate states. Category logging replaces the document's previous temporary snapshot even when its FID differs. These are important differences for callers assembling multi-step operations.
+
+##### 5. Integration and transaction control
+
+FINALIZE_ADDTIONAL_PROCESS serializes registered table names into the LOGGING JSON array; REVERSE_UPDATE reads that array and invokes this method with RESTORING. Unknown table names invoke R with the supported-table list. No direct COMMIT, ROLLBACK or exception handler is present; the caller must maintain transaction consistency between snapshot, mutation and restoration.
+
+**Source reference:** supplied LOAN_API Body lines 4950–5179; Specification lines 314–317.
 
 **Signature**
 
@@ -4521,13 +4688,13 @@ procedure table_log_operation(p_doc_no     in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_table_name` | IN | Supplied `p_table_name` input (varchar2) |
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_oper_type` | IN | Operation type selector |
+| `p_table_name` | IN | Exact supported source-table name (see routing table) |
+| `p_tx_fid` | IN | Operation identifier used for snapshot association and restoration |
+| `p_oper_type` | IN | LOGGING captures current rows; RESTORING replaces current rows from snapshot |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PAYMENT_PLAN, LOAN_FLOW_RATIO_INFO, LOAN_STOP_RATIO_INFO, LOAN_CATEGORY, KRD_KOM_PLAN_DETAY and their snapshot tables; [finalize_addtional_process](#finalize-addtional-process), [reverse_update](#reverse-update). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing document/FID, invalid non-NULL mode, invalid logging state or unsupported table invokes R; SQL failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
@@ -4540,8 +4707,47 @@ procedure table_log_operation(p_doc_no     in varchar2,
 
 **Description**
 
-Creates or posts debit and credit journal entries for the supplied transaction. It uses the provided entry collection, transaction caller and `CREATE` or `POST` mode to select the required accounting processing path. The transaction identifier is an `IN OUT` parameter, allowing the operation to associate generated or existing transaction data with the journal posting.
+Creates journal entries from a supplied debit/credit collection and optionally posts them. It also supports expense-only processing when linked expense log rows exist.
 
+##### 1. Entry gate and transaction identity
+
+If P_TX_FID is supplied, count SS_MUH1201_0_LOG rows with that FID and a non-NULL C_FK_ID or E_FK_ID. Processing starts only if the entry collection has elements or the expense count is positive. Otherwise the method does nothing, including no mode validation or FID generation.
+
+Inside the gate, CREATE and POST are accepted modes; other non-NULL values invoke R. Use NVL(P_TX_FID,TRN_BROKER.GET_ID) as the local FID. If P_IS_EOD = Y, register it through TRN_BROKER.REGISTER_EOD with the supplied caller, procedure label Loan Voucher and hardcoded branch 801. Other EOD flag values skip registration.
+
+##### 2. Transaction details and staging
+
+For a nonempty collection, TRN_BROKER.SETTXDETAILS receives debit and credit branch/account/subaccount, debit foreign/local amounts and debit description from element 1. P_CCY is NULL and P_BOOK_ID is LOAN. For an expense-only request, supply only FID, NULL currency and book.
+
+Delete all ENTRIES_LIST_TAB rows for the local FID. Insert collection rows with the FID and GLBL.GETSYSDATE when NVL(DR_AMOUNT,0) + NVL(CR_AMOUNT,0) is nonzero. The test is a sum, not a check that debit and credit are independently nonzero or equal. The method does not explicitly validate balanced entries or positive amounts.
+
+##### 3. Local-currency conversion
+
+Construct SQL over the staged rows, projecting debit and credit fields separately. For each side the local amount expression is:
+
+`GREATEST(NVL(explicit local amount, ROUND(foreign amount × exchange rate,2)),0.01)`
+
+The rate is obtained through GLBL_FUNCTIONS.GUN_KUR_BUL for the staged transaction date and the account currency from GLBL_HESAP.GET_ACC_CUR, using TCMB and DA selectors. A supplied local amount takes precedence over the calculated amount but still passes through the minimum 0.01 rule. A NULL result after NVL remains NULL under GREATEST.
+
+For example, assuming a rate of 1.70 and foreign amount 100, an unspecified local amount becomes 170.00. A supplied local amount of 169.00 is used instead. A non-NULL calculated or supplied value below 0.01 becomes 0.01. Debit and credit are treated independently.
+
+##### 4. Journal creation and posting
+
+Print the generated SQL via DBMS_OUTPUT and call PA_API#.CREATE_J_WSQL with the FID, SQL, transaction-number variable D_SIRA and LOAN book.
+
+| Mode / condition | Action after journal creation |
+|---|---|
+| CREATE | No explicit POST_JOURNAL call |
+| POST and D_SIRA != -1 | MM_ACCOUNTING#.POST_JOURNAL with P_CONTROL = 0 |
+| POST and D_SIRA = -1 (or NULL comparison) | Skip explicit posting |
+
+When posting is called, L_ERR = 0 sets transaction state CLOSED; otherwise set ERR, including NULL. The procedure does not explicitly raise an application error solely because L_ERR is nonzero. Return the local transaction FID through P_TX_FID once processing reaches the end of the gate.
+
+##### 5. Transaction and dependency boundaries
+
+The method directly deletes/inserts staging rows but does not explicitly commit or roll back. Journal validation, journal-line creation, posting effects and any internal transaction handling are delegated to the accounting and broker packages. A nonempty collection with only filtered-out rows still reaches journal creation. There is no local exception handler; downstream exceptions propagate.
+
+**Source reference:** supplied Body lines 4441–4558; Specification lines 319–323.
 
 **Signature**
 
@@ -4557,15 +4763,15 @@ Procedure do_journal_entry(p_entries_list  g_entries_list_tab,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_entries_list` | IN | Supplied `p_entries_list` input (g_entries_list_tab) |
-| `p_trn_caller_id` | IN | Supplied `p_trn_caller_id` input (number) |
-| `p_tx_fid` | IN OUT | Transaction identifier |
-| `p_trn_type` | IN | Transaction direction/type selector |
-| `p_is_eod` | IN | Supplied `p_is_eod` input (varchar2) |
+| `p_entries_list` | IN | Debit/credit record collection; first element provides transaction summary |
+| `p_trn_caller_id` | IN | Caller identifier passed to EOD registration |
+| `p_tx_fid` | IN OUT | Existing or newly generated transaction FID, returned after processing |
+| `p_trn_type` | IN | CREATE creates journal; POST also attempts posting |
+| `p_is_eod` | IN | Y registers EOD transaction; defaults to Y |
 
-**Dependencies:** `TRN_BROKER`, `GLBL_FUNCTIONS`, `GLBL_HESAP`, `PA_API#`, `MM_ACCOUNTING#` · [Dependency register](dependencies.md).
+**Dependencies:** SS_MUH1201_0_LOG, ENTRIES_LIST_TAB, TRN_BROKER, GLBL, GLBL_FUNCTIONS, GLBL_HESAP, PA_API#, MM_ACCOUNTING#, DBMS_OUTPUT. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid non-NULL mode invokes R inside processing gate; posting error sets ERR; dependent exceptions propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
@@ -4578,9 +4784,43 @@ Procedure do_journal_entry(p_entries_list  g_entries_list_tab,
 
 **Description**
 
-Constructs journal-entry data for a requested loan operation and transaction. It first resolves the operation definition from `LOAN_OPERATION_DESC`, then selects the associated voucher configuration and query rules from `LOAN_OPERATION_VOUCHER`. These settings determine the accounting fields, grouping and value expressions needed for the selected operation.
+Transforms configured loan-operation query results into debit/credit journal records and delegates journal creation or posting to DO_JOURNAL_ENTRY. The voucher definition is metadata-driven rather than hardcoded for every operation.
 
-The voucher query results are collected and transformed into the debit/credit entry structure used by journal processing, including grouping where the configured result contains multiple rows. The procedure checks the required configuration rather than silently creating partial entries when a mapping is missing or ambiguous. The transaction type determines how the resulting journal operation is handled.
+##### 1. Resolve operation definition and execute voucher query
+
+Select exactly one LOAN_OPERATION_DESC row by P_OPER_TYPE. Missing, duplicate and other lookup errors invoke distinct R messages. If VOUCHER_QUERY is NULL, the entire voucher-processing branch is skipped, including expense-only checks.
+
+Otherwise uppercase the complete configured SQL text and replace every literal :TX_FID occurrence with P_TX_FID. This is textual replacement, not bind execution, and also uppercases string literals in the configured SQL. Pass the resulting query and QUERY_RESULT_TYPE to GET_VOUCHER_DATA_FROM_QUERY.
+
+##### 2. Select voucher templates per result group
+
+For every returned group record, read LOAN_OPERATION_VOUCHER rows matching the operation and exact GROUP_CODE, ordered by SEQUENCE_ID. Reset the journal-entry record for each template. A group with no matching template invokes R, even if no journal would otherwise be required.
+
+##### 3. Map query columns into debit and credit fields
+
+For each column returned by the group, uppercase its name and compare it to each configured voucher-field value (also uppercased). Matching names populate the respective record fields: branch, account, subaccount, amount, local-currency amount, customer type, period, product and description, separately for debit and credit.
+
+This is column-name mapping, not evaluation of arbitrary expressions in these mapping fields. Unmatched fields remain NULL. Numeric fields receive text via implicit conversion. A conversion or assignment error invokes R with column name, value and SQLERRM.
+
+##### 4. Conditional voucher creation
+
+For each template, uppercase REQUIREMENT and repeatedly replace occurrences of each query column name with its value. VARCHAR2 values are surrounded with single quotes; other column types use the returned textual representation. Replacement is not token-aware or bind-based and does not escape embedded quotes in text. Configured queries and requirements must therefore be trusted and reviewed for valid syntax and value handling.
+
+Execute a dynamic PL/SQL block that evaluates the resulting condition, defaulting a NULL requirement to 1=1, and returns Y or N through an OUT bind. Append the journal record only if Y. A false or NULL condition takes the N branch. Requirement evaluation failures invoke R with the rendered condition.
+
+Illustration: a template mapping DR_AMOUNT and CR_AMOUNT to a returned AMOUNT column of 125, with requirement AMOUNT > 0, creates a record carrying 125 on both sides when all other required fields are mapped. With amount zero, that requirement skips the record. No independent balancing validation is implemented here.
+
+##### 5. Expense-only path and dispatch
+
+If no records were appended and the original FID is non-NULL, count linked expense log rows in SS_MUH1201_0_LOG where C_FK_ID or E_FK_ID is non-NULL. If either journal records or qualifying expenses exist, call DO_JOURNAL_ENTRY with the built collection, operation's TRN_CALLER, local FID, supplied mode and operation's IS_EOD_OPER_YN.
+
+The generated or changed local FID is not returned through P_TX_FID because that parameter is IN. A template can exist while all requirements evaluate false; that is not the missing-template error.
+
+##### 6. Error and transaction handling
+
+The outer WHEN OTHERS invokes R with the operation code and SQLERRM. There is no explicit COMMIT or ROLLBACK and no direct journal-table DML in this wrapper; posting and staging occur in the delegated method. A NULL voucher query is a no-op regardless of expense records.
+
+**Source reference:** supplied Body lines 4560–4735; Specification lines 325–327.
 
 **Signature**
 
@@ -4594,13 +4834,13 @@ procedure create_journal_entries(p_oper_type in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation type selector |
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_trn_type` | IN | Transaction direction/type selector |
+| `p_oper_type` | IN | Exact configured loan operation determining query, templates and transaction caller |
+| `p_tx_fid` | IN | Input transaction FID substituted into configured SQL; local changes not returned |
+| `p_trn_type` | IN | Journal processing mode forwarded to DO_JOURNAL_ENTRY |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OPERATION_DESC, LOAN_OPERATION_VOUCHER, SS_MUH1201_0_LOG, dynamic PL/SQL; [get_voucher_data_from_query](#get-voucher-data-from-query), [do_journal_entry](#do-journal-entry). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Operation lookup failure, missing group template, column conversion or requirement evaluation errors invoke R; outer handler adds operation context. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
