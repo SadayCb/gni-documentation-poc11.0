@@ -385,9 +385,25 @@ Procedure init_global_variables(p_doc_no varchar2,
 
 **Description**
 
-Determines a configured amount from `LOAN_AMOUNT_RANGE_INFO` for the requested loan operation, account type and transaction amount. The selection matches `OPER_TYPE` and `ACC_TYPE`, requires the amount to fall within the configured `MIN_AMOUNT` and `MAX_AMOUNT` bounds, and considers the tranche type where the configuration either permits a NULL value or matches the supplied type.
+Looks up a configured return amount for a loan operation, account type, tranche type and input amount. This function is a configuration resolver rather than an arithmetic fee calculator.
 
-When exactly one configuration matches, the function returns its `RETURN_AMOUNT`, treating a NULL result as zero. No matching range or overlapping matching ranges are treated as configuration errors. The function resolves a configured value; it does not post a payment.
+##### 1. Matching rules
+
+The function selects RETURN_AMOUNT from LOAN_AMOUNT_RANGE_INFO using exact matches for OPER_TYPE and ACC_TYPE. A configuration with NULL TRANCHE_TYPE matches any requested tranche type; a non-NULL configured type must equal P_TRANCHE_TYPE. If the caller supplies NULL, only the generic NULL configuration can match.
+
+The input amount defaults to zero for lookup purposes through NVL(P_AMOUNT,0). Both MIN_AMOUNT and MAX_AMOUNT are inclusive because the predicate uses BETWEEN. No rounding, interpolation, percentage calculation or priority ordering is applied.
+
+##### 2. Result and configuration conflicts
+
+Exactly one row must match. Its RETURN_AMOUNT is returned unchanged, except NULL becomes zero. A generic tranche row and a matching specific row are not ranked; if both match, the SELECT INTO raises TOO_MANY_ROWS. Adjacent ranges sharing an inclusive boundary can also conflict.
+
+For example, a configured interval 0–100 with return amount 5 yields 5 for input 80. If a second matching interval 100–200 exists, input 100 matches both intervals. Such overlap must be resolved in configuration, not assumed to select the more specific row.
+
+##### 3. Errors and data access
+
+NO_DATA_FOUND and TOO_MANY_ROWS each invoke R with distinct configuration messages. Other failures invoke R with a general lookup message. There is no explicit fallback return in the exception handlers; the R implementation determines error propagation. The function only reads LOAN_AMOUNT_RANGE_INFO and contains no DML or transaction control.
+
+**Source reference:** supplied LOAN_API Body, lines 1351–1372; Specification, lines 110–113.
 
 **Signature**
 
@@ -404,10 +420,10 @@ function get_amount_by_range(p_oper_type    in varchar2,
 |---|---|---|
 | `p_oper_type` | IN | Operation type selector |
 | `p_acc_type` | IN | Loan account type |
-| `p_tranche_type` | IN | Supplied `p_tranche_type` input (varchar2) |
-| `p_amount` | IN | Amount supplied for processing |
+| `p_tranche_type` | IN | Optional tranche type; generic NULL configurations also match |
+| `p_amount` | IN | Input amount to compare against inclusive range bounds; NULL treated as zero |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** Configured RETURN_AMOUNT as NUMBER; NULL return amount is converted to zero.
 
 **Dependencies:** [Dependency register](dependencies.md).
 
@@ -2154,8 +2170,47 @@ function get_annuity_schedule(p_begin_date      date,
 
 **Description**
 
-Determines the day counts used for loan interest calculation. It evaluates the previous calculation date, transaction date, payment day, interest convention, rate type and periodicity, and returns both the calculation-day count and the applicable year-day basis. These outputs support subsequent interest calculations and do not themselves post interest.
+Returns the numerator and denominator used by downstream interest accrual calculations. It implements configuration-dependent date arithmetic, including a specific month-end adjustment for 30-day month conventions, without calculating or posting a monetary accrual.
 
+##### 1. Preconditions and convention lookup
+
+P_PYMT_DAY must not be NULL. For a transaction date later than the last calculation date, the procedure reads exactly one LOAN_INT_CALC_TYPES_PR row matching UPPER(P_INT_CALC_TYPE), P_RATE_TYPE and P_INT_RATE_PERIODICITY. Lookup failures invoke R. Only the calculation-type input is uppercased.
+
+##### 2. Annual denominator
+
+If the configured YEAR_DAY_COUNT is ACT, the procedure finds the last day of the transaction date's year and converts its day-of-year (DDD) to a number. Under the usual Gregorian calendar this produces 365 or 366. Otherwise the configured value is converted to NUMBER directly. There is no independent check that the denominator is positive.
+
+##### 3. Calculation day count
+
+If MONTH_DAY_COUNT is not '30', the base day count is P_TRN_DATE minus P_LAST_CALC_DATE.
+
+For MONTH_DAY_COUNT = '30', the working last calculation date is moved to the later of itself and the last day of its month when its day-of-month equals 30. The base day count is then the transaction date minus that adjusted date.
+
+The procedure also adjusts the count around the transaction month's end:
+
+| Transaction date | Additional days |
+|---|---|
+| Day immediately before month-end | GREATEST(payment day - day number of month-end, 0) |
+| Month-end | 30 - day number of transaction date - GREATEST(payment day - day number of transaction date, 0) |
+| Other dates | 0 |
+
+The final calculation-day count is GREATEST(NVL(base days,0) + NVL(additional days,0),0). The algorithm should not be generalized to every 30/360 market convention; these are the specific implemented rules.
+
+##### 4. Same-day and reversed intervals
+
+If the transaction date equals the last calculation date, the lookup is skipped: the calculation-day output is zero and the year-day output remains NULL. A transaction date earlier than the last calculation date invokes R. NULL date inputs do not satisfy either comparison and likewise leave the default outputs (subject to the payment-day validation).
+
+##### 5. Illustrative calculations
+
+For an actual-day convention with a fixed denominator of 365, dates 10 June and 13 June yield 3 calculation days and denominator 365.
+
+For a configured 30-day month in a 31-day month, a last calculation date of 30 January and a transaction date of 1 February move the working last date to 31 January, yielding one calculation day (assuming midnight dates). These examples illustrate the implemented arithmetic, not an Oracle test execution.
+
+##### 6. Dependencies and transaction effects
+
+Reads LOAN_INT_CALC_TYPES_PR and uses Oracle date functions. No direct DML, COMMIT or ROLLBACK. Supporting callers such as DO_INT_CALCULATION consume the OUT parameters for accrual calculations.
+
+**Source reference:** supplied LOAN_API Body, lines 1374–1450; Specification, lines 115–122.
 
 **Signature**
 
@@ -2174,14 +2229,14 @@ procedure get_interest_calc_info(p_last_calc_date       in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_last_calc_date` | IN | Supplied `p_last_calc_date` input (date) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (number) |
-| `p_trn_date` | IN | Supplied `p_trn_date` input (date) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_rate_type` | IN | Supplied `p_rate_type` input (varchar2) |
-| `p_int_rate_periodicity` | IN | Supplied `p_int_rate_periodicity` input (varchar2) |
-| `p_calc_day_count` | OUT | number value populated by the operation |
-| `p_year_day_count` | OUT | number value populated by the operation |
+| `p_last_calc_date` | IN | Previous calculation date |
+| `p_pymt_day` | IN | Payment day of month used in month-end adjustment; required |
+| `p_trn_date` | IN | Transaction/calculation date |
+| `p_int_calc_type` | IN | Configured interest calculation convention |
+| `p_rate_type` | IN | Rate type used to select convention configuration |
+| `p_int_rate_periodicity` | IN | Rate periodicity used to select convention configuration |
+| `p_calc_day_count` | OUT | Calculated nonnegative day count |
+| `p_year_day_count` | OUT | Configured annual denominator; NULL if no forward interval |
 
 **Dependencies:** [Dependency register](dependencies.md).
 
@@ -2761,8 +2816,42 @@ function get_amount_for_pen_calc(p_date                    in date,
 
 **Description**
 
-Returns the set of dates on which interest calculation should occur for the supplied last-calculation date and EOD/SOD context. The function uses the configured interest calculation phase to determine eligible processing dates. Unsupported phase or timing parameters are rejected instead of producing an arbitrary date sequence.
+Builds an ordered date collection for interest calculation using the logical banking date GLBL.GETSYSDATE, the previous calculation-access date, current processing phase and configured calculation timing. It can include previously missed calendar dates.
 
+##### 1. Processing mode validation
+
+P_EOD_SOD and P_INT_CALC_AT are uppercased into VARCHAR2(1) and VARCHAR2(3) variables. Accepted phase codes are E/S and accepted calculation timings EOD/SOD. Unsupported values invoke R. The code uses NOT IN, so NULL is not rejected by those checks; a NULL timing reaches the final invalid-timing branch. Inputs exceeding local variable widths can fail during assignment.
+
+##### 2. Determine calculation window
+
+Let B be GLBL.GETSYSDATE, W the next working day returned by GLBL_TARIH.SONRAKI_ISGUNU(B), and M the last calendar day of B's month. The special month-opening condition is GLBL_TARIH.AYBASI(B) = B and the day number of B is not 01.
+
+| Timing and condition | First date F | Last boundary L |
+|---|---|---|
+| EOD timing, S phase and special month opening | First calendar day of month | B |
+| Other EOD timing | B | LEAST(W, M + 1) |
+| SOD timing, special month opening | First calendar day of month | LEAST(W, M) |
+| Other SOD timing | B | LEAST(W, M) |
+
+The SOD-timing branch does not otherwise distinguish E and S after initial validation. The exact business calendar is controlled by GLBL_TARIH.
+
+##### 3. Backfill and current-window generation
+
+First advance P_LAST_CALC_ACCESS_DATE by one day repeatedly, collecting dates strictly before F. Then append F and successive calendar dates, stopping when the next date is greater than or equal to L. Thus L is normally exclusive. Because the second loop appends before testing, F is included even when F equals L or is later than L. The collection is not restricted to business days.
+
+A NULL last-access date makes the first loop unable to reach its exit condition; callers must supply a valid date. The function also does not suppress the current window when the last-access date is already at or after F.
+
+##### 4. Illustrative date sequence
+
+Assume B is Friday 12 June, W is Monday 15 June, EOD timing, E phase, and previous access is 10 June. The backfill contributes 11 June, and the current window contributes 12, 13 and 14 June. The returned sequence is 11–14 June, not 15 June. This example assumes the stated working-day calendar.
+
+##### 5. Difference from GET_INTEREST_CALC_DATES_EX
+
+The EX variant uses an explicit reference date, omits backfill and caps the ordinary EOD window at month-end rather than month-end + 1. These differences matter when selecting a routine for historical or month-end processing.
+
+No direct DML or transaction control occurs. Dependencies include GLBL.GETSYSDATE and GLBL_TARIH calendar routines.
+
+**Source reference:** supplied LOAN_API Body, lines 1452–1514; Specification, lines 124–127.
 
 **Signature**
 
@@ -2777,11 +2866,11 @@ function get_interest_calc_dates(p_last_calc_access_date in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_last_calc_access_date` | IN | Supplied `p_last_calc_access_date` input (date) |
+| `p_last_calc_access_date` | IN | Previous calculation-access date; used to backfill omitted dates |
 | `p_eod_sod` | IN | EOD/SOD processing selector |
-| `p_int_calc_at` | IN | Supplied `p_int_calc_at` input (varchar2) |
+| `p_int_calc_at` | IN | Configured calculation timing EOD or SOD |
 
-**Returns:** `loan_api.g_date_tab_type` result; interpretation follows the documented purpose and source processing.
+**Returns:** Ordered G_DATE_TAB_TYPE collection containing backfill and current-window dates.
 
 **Dependencies:** `GLBL_TARIH` · [Dependency register](dependencies.md).
 
@@ -2798,8 +2887,36 @@ function get_interest_calc_dates(p_last_calc_access_date in date,
 
 **Description**
 
-Determines interest calculation dates using the supplied reference date, EOD/SOD phase and interest-calculation timing. The function applies the corresponding phase rules and returns the calculated date collection. Invalid EOD/SOD or calculation-timing values are treated as parameter errors.
+Constructs a calendar-date collection for a caller-supplied reference date. Unlike GET_INTEREST_CALC_DATES, it does not use the logical banking date or backfill dates since a prior calculation.
 
+##### 1. Phase and timing inputs
+
+P_DATE is assigned as the local reference date. The processing phase and timing are uppercased into VARCHAR2(1) and VARCHAR2(3) variables. Accepted values are E/S and EOD/SOD respectively. Unsupported values invoke R; NOT IN comparisons do not themselves reject NULL, and NULL timing reaches the final invalid-timing branch.
+
+##### 2. Window selection
+
+Let B = P_DATE, W = GLBL_TARIH.SONRAKI_ISGUNU(B), M = LAST_DAY(B). The special month-opening condition is GLBL_TARIH.AYBASI(B) = B and B is not the first calendar day of its month.
+
+| Timing and condition | First date F | Last boundary L |
+|---|---|---|
+| EOD timing, S phase and special month opening | First calendar day of month | B |
+| Other EOD timing | B | LEAST(W, M) |
+| SOD timing, special month opening | First calendar day of month | LEAST(W, M) |
+| Other SOD timing | B | LEAST(W, M) |
+
+The important distinction from the non-EX function is the ordinary EOD boundary M rather than M + 1.
+
+##### 3. Collection behavior and boundary cases
+
+The loop appends F, advances by one calendar day and exits when the incremented date reaches or exceeds L. The boundary is normally exclusive; F is nevertheless appended even when F equals or exceeds L. Non-working days within the interval are included. A NULL reference date may lead to NULL boundaries and a loop that cannot satisfy its exit condition; this input is not explicitly guarded.
+
+For example, with reference date 29 January, next working day 1 February and EOD timing/E phase, the EX variant returns 29 and 30 January. Under equivalent logical-date conditions the non-EX current window includes 31 January as well. These are illustrative calendar assumptions.
+
+##### 4. Dependencies and side effects
+
+Uses GLBL_TARIH.AYBASI and SONRAKI_ISGUNU to establish the date window. It returns G_DATE_TAB_TYPE and contains no direct DML, COMMIT or ROLLBACK. No actual accrual is performed by this function.
+
+**Source reference:** supplied LOAN_API Body, lines 1516–1570 (date-generation function); Specification, lines 129–132.
 
 **Signature**
 
@@ -2814,11 +2931,11 @@ function get_interest_calc_dates_ex(p_date        in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective/processing date |
+| `p_date` | IN | Explicit reference date used to derive the calendar window |
 | `p_eod_sod` | IN | EOD/SOD processing selector |
-| `p_int_calc_at` | IN | Supplied `p_int_calc_at` input (varchar2) |
+| `p_int_calc_at` | IN | Configured calculation timing EOD or SOD |
 
-**Returns:** `g_date_tab_type` result; interpretation follows the documented purpose and source processing.
+**Returns:** Ordered G_DATE_TAB_TYPE collection for the reference-date window, without historical backfill.
 
 **Dependencies:** `GLBL_TARIH` · [Dependency register](dependencies.md).
 
@@ -3130,9 +3247,64 @@ Procedure do_overdue_transit_operation(p_min_id number default null,
 
 **Description**
 
-Determines whether an installment requires an overdue-related operation, using the supplied account group, due date, grace days, current and overdue balances, maturity date and loan status. The decision logic evaluates whether the installment has passed the applicable grace threshold and whether the remaining amount exceeds the configured minimum.
+Classifies a loan installment as requiring an overdue transfer (OVERDUE), a transit transfer (TRANSIT), or no operation (NULL). It computes a decision only; it does not execute accounting transfers.
 
-The grace-day interpretation is influenced by `P_OVERDUE_GRACE_DAYS_TYPE` and `P_PLAN_TYPE`, so principal and interest may follow different transition criteria. The function returns the operation type required for the given installment state, or no operation when the conditions for a transition are not met. It only decides the transition; the caller performs the actual account movement.
+##### 1. Initial state and validation
+
+The working plan date, account group, current balance, overdue balance, grace days and minimum threshold initially equal the supplied parameters. A negative original overdue balance invokes R before any special-mode processing. The original current balance is checked for negativity later, after the special-mode branches; the KOS early-return path bypasses that later check.
+
+##### 2. INDIVIDUAL grace mode for interest
+
+When P_OVERDUE_GRACE_DAYS_TYPE = 'INDIVIDUAL' and P_PLAN_TYPE = 'INT', the decision uses principal-plan information instead of the originally supplied interest balances. The function reads LOAN_PAYMENT_PLAN joined to LOAN_ACC_TYPES_PR for the specified document, with eligible payment-plan account groups MAIN, MAIN_TRS and OVD_MAIN, nonzero outstanding amounts and plan dates on or before P_DATE.
+
+The outstanding amount is NVL(PAYMENT_AMOUNT,0) minus NVL(PAID_AMOUNT,0). The working current balance sums MAIN and MAIN_TRS amounts; the overdue balance sums OVD_MAIN amounts whose plan date plus the original grace days is on or before P_DATE. The working date is the maximum derived plan date (falling back to P_PLAN_DATE). The IS_CLOSED filter is commented out, so it does not restrict selection. If the working current balance is zero, the code replaces it with 0.1. This is an explicit decision input adjustment, not a posted financial amount.
+
+##### 3. KOS grace mode for interest
+
+When the mode is KOS and plan type INT, two queries evaluate qualifying principal and interest rows respectively. Both require the specified document, non-grace rows, nonzero outstanding amount, plan date on or before the processing date and loan maturity strictly after that date. The payment-plan eligibility and closed-row filters are commented out.
+
+The principal query replaces the working date and balances and also sums the original scheduled payment amounts (not just remaining amounts). The interest query selects MAX(ACC_TYPE) across qualifying INT, INT_TRS and OVD_INT groups.
+
+- If the summed principal payment amount is nonzero, return TRANSIT immediately, except when the selected interest account type is exactly INT_TRS, in which case return NULL.
+- If the sum is zero, restore the original supplied current and overdue balances; the derived working plan date remains unchanged.
+
+The account type obtained by MAX is not necessarily the most recent interest row. The business meaning of the KOS code itself is not established by the supplied package.
+
+##### 4. Maturity, write-off and existing delinquency
+
+Unless an earlier return occurred, adjust the grace settings using the original overdue balance (not the recalculated working balance):
+
+| Condition (first match wins) | Minimum threshold | Grace days |
+|---|---|---|
+| Loan status WOFF | 0 | 0 |
+| At/after maturity; original overdue balance zero or NULL | 0 | Unchanged |
+| At/after maturity; original overdue balance positive | 0 | 0 |
+| Before maturity; original overdue balance positive | Unchanged | 0 |
+| Otherwise | Unchanged | Unchanged |
+
+The original P_BALANCE is then checked for negative values. Both negative-balance checks call R; its exact error code and behavior are outside the verified scope.
+
+##### 5. Decision rules
+
+Evaluate the following conditions in order, using the working date and balances and adjusted settings. Let D = working plan date + grace days, A = working current balance + working overdue balance, M = minimum threshold.
+
+| Priority | Condition | Return |
+|---|---|---|
+| 1 | Account group not OVD_MAIN/OVD_INT; D <= processing date; A > M | OVERDUE |
+| 2 | Account group not MAIN_TRS/INT_TRS; and (D > processing date or A between 0.01 and M inclusive) | TRANSIT |
+| 3 | Neither branch matched | NULL |
+
+These are exact code conditions, not a guarantee that all possible input account groups are valid. NULL comparisons follow Oracle three-valued logic.
+
+##### 6. Illustrative scenarios
+
+For ordinary mode, MAIN group, plan date 10 June, grace days 3, threshold 20, current balance 100 and no prior overdue amount, before maturity: processing on 12 June yields TRANSIT; processing on 13 June yields OVERDUE. With a current balance of 20 on 13 June the result is TRANSIT, because the overdue condition requires strictly more than the threshold. For a pre-maturity contract with positive prior overdue balance the grace days become zero.
+
+##### 7. Data access and side effects
+
+Reads LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR and (for KOS) KRD_TEKLIF_DETAY. No direct DML, COMMIT or ROLLBACK is present. The private preparation routine uses this result to populate overdue/transit processing candidates.
+
+**Source reference:** supplied LOAN_API Body, lines 990–1273; Specification, lines 96–108.
 
 **Signature**
 
@@ -3157,19 +3329,19 @@ function get_ovd_trs_oper_type(p_date               in date,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_date` | IN | Effective/processing date |
-| `p_acc_type_group` | IN | Supplied `p_acc_type_group` input (varchar2) |
-| `p_plan_date` | IN | Supplied `p_plan_date` input (date) |
-| `p_overdue_grace_days` | IN | Supplied `p_overdue_grace_days` input (number) |
-| `p_balance` | IN | Supplied `p_balance` input (number) |
-| `p_overdue_min_amount` | IN | Supplied `p_overdue_min_amount` input (number) |
-| `p_ovd_balance` | IN | Supplied `p_ovd_balance` input (number) |
-| `p_loan_end_date` | IN | Supplied `p_loan_end_date` input (date) |
-| `p_loan_status` | IN | Supplied `p_loan_status` input (varchar2) |
-| `P_OVERDUE_GRACE_DAYS_TYPE` | IN | Supplied `P_OVERDUE_GRACE_DAYS_TYPE` input (VARCHAR2) |
-| `P_PLAN_TYPE` | IN | Supplied `P_PLAN_TYPE` input (VARCHAR2) |
+| `p_acc_type_group` | IN | Account group used to classify the transition |
+| `p_plan_date` | IN | Original installment date |
+| `p_overdue_grace_days` | IN | Original grace period in days |
+| `p_balance` | IN | Original non-overdue installment balance |
+| `p_overdue_min_amount` | IN | Configured minimum overdue amount |
+| `p_ovd_balance` | IN | Original existing overdue balance |
+| `p_loan_end_date` | IN | Contractual maturity date |
+| `p_loan_status` | IN | Loan status; WOFF disables both grace controls |
+| `P_OVERDUE_GRACE_DAYS_TYPE` | IN | Grace mode; INDIVIDUAL and KOS have special interest branches |
+| `P_PLAN_TYPE` | IN | Plan category; INT activates special grace-mode processing |
 | `p_doc_no` | IN | Loan document identifier |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** OVERDUE, TRANSIT or NULL (no selected operation).
 
 **Dependencies:** [Dependency register](dependencies.md).
 
