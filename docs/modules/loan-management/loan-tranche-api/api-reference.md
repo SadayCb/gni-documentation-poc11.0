@@ -102,7 +102,39 @@ Creates, executes, and consolidates loan tranches.
 
 **Description**
 
-In CREATE mode, looks up `KRD_TEKLIF_DETAY` by `MUKAVELE_NO`, requires tranche enablement and mandatory inputs, and resolves a missing interest commission via `LOAN_API.get_amount_by_range` for `BY_RANGE` loans. Stages a `TRANCHE` operation through `APEX_KRD2204_0_API_P`, calls KRD2204 validation, then execution. DELETE mode retrieves `TRN_ID` from `GLBL_TRANSACTION` by transaction FID and deletes the staged operation before running KRD2204 execution.
+Provides the OAPI-facing transaction wrapper for creating or deleting a tranche through KRD2204. It prepares the transaction header and delegates validation and execution; it is not the lower-level CREATE_TRANCHE implementation.
+
+##### 1. Transaction identity
+
+Initialize local FID as NVL(P_TX_FID, TRN_BROKER.GET_ID), and assign it to the IN OUT parameter before mode-specific processing. The same FID is used for subsequent KRD2204 calls. The method accepts exact CREATE and DELETE modes.
+
+##### 2. CREATE eligibility
+
+Require non-NULL contract number, tranche type and tranche amount. Look up exactly one KRD_TEKLIF_DETAY row by MUKAVELE_NO; lookup exceptions invoke R. Reject WITH_TRANCHE_INFO_YN = N. The predicate does not explicitly reject NULL or other unexpected flag values. There is no direct positive-amount, tranche-term or active-contract validation in this wrapper.
+
+Set KRD2204_0_API.G_CALLER to OAPI and G_TXFID to the local transaction identifier.
+
+##### 3. Interest-commission amount and header
+
+If INT_CALC_METHOD = BY_RANGE and the supplied interest commission is NULL, call LOAN_API.GET_AMOUNT_BY_RANGE with operation TRANCHE, account type INT and NVL(requested tranche amount,0). An explicitly supplied zero is preserved and does not trigger this lookup.
+
+Create the KRD2204 header through APEX_KRD2204_0_API_P.INS_KRD2204_0 with operation TRANCHE, document and memorandum from the contract, allocation type 1, requested tranche amount, type and term, commission amount zero, resolved interest commission, HAS_COM_SCHEDULE = N, STATE = I, IS_EOD_TRN = N and HAS_SCHEDULE_UPD_TYPE = N.
+
+Read the generated header FID from APEX_KRD2204_0_COLL_P.G_NEW_FID, assign KRD2204_0_API.G_FID, and call JUSTDOIT(FID, VALIDATE).
+
+##### 4. DELETE mode
+
+Retrieve GLBL_TRANSACTION.TRN_ID by the local FID. Lookup failures invoke R. Pass the returned TRN_ID to APEX_KRD2204_0_API_P.DEL_KRD2204_0. This branch does not perform the CREATE-specific contract lookup, global assignments or explicit VALIDATE call. If the caller supplies NULL FID, local initialization can generate a fresh one before this lookup; the method does not separately validate that a deletion FID was supplied.
+
+##### 5. Common execution and errors
+
+After the selected mode branch, call KRD2204_0_API.JUSTDOIT with the same transaction FID. Invalid modes invoke R. An outer WHEN OTHERS invokes R with wrapper context and SQLERRM. There is no explicit COMMIT, ROLLBACK or direct INSERT into LOAN_TRANCHE_INFO in this wrapper. Actual validation, tranche creation and reversal are delegated.
+
+##### 6. Source review note
+
+The supplied Body declares the local name L_LOAN_TRANCHE_LIST twice consecutively with the same type (lines 976–977). Both declarations are unused in the shown procedure. The duplicate declaration is recorded as a source-review observation; Oracle compilation was not performed and the PL/SQL is not modified by this documentation.
+
+**Source reference:** supplied current Body lines 968–1057; Specification lines 84–90.
 
 **Signature**
 
@@ -120,19 +152,17 @@ procedure do_create_tranche(p_contract_no    varchar2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_contract_no` | IN | Loan contract number used to locate the loan. |
-| `p_tranche_type` | IN | Tranche type supplied for creation. |
-| `p_tracnhe_term` | IN | Tranche term supplied for creation (spelling follows package specification). |
-| `p_tranche_amount` | IN | Requested tranche amount. |
-| `p_int_com_amount` | IN | Interest commission amount; may be derived for BY_RANGE loans. |
-| `p_trn_type` | IN | History change mode (I/U/D) or requested operation mode. |
-| `p_tx_fid` | IN OUT | Transaction identifier supplied by the caller or generated and returned to it. |
+| `p_contract_no` | IN | Required in CREATE; exact MUKAVELE_NO lookup |
+| `p_tranche_type` | IN | Required in CREATE; forwarded to operation header |
+| `p_tracnhe_term` | IN | Optional tranche term forwarded without local validation; public spelling retained |
+| `p_tranche_amount` | IN | Required non-NULL amount in CREATE; no local positivity test |
+| `p_int_com_amount` | IN | Explicit interest commission or derived BY_RANGE amount when NULL |
+| `p_trn_type` | IN | Exact CREATE or DELETE operation mode, not I/U/D |
+| `p_tx_fid` | IN OUT | IN OUT transaction identifier; allocated when NULL and reused for execution |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, GLBL_TRANSACTION, TRN_BROKER, APEX_KRD2204_0_API_P, APEX_KRD2204_0_COLL_P, KRD2204_0_API; [LOAN_API.get_amount_by_range](../loan-api/api-reference.md#get-amount-by-range). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 967–1057.*
+**Errors:** Mandatory CREATE input, contract lookup, disabled tranche flag, deletion transaction lookup or invalid mode invokes R; outer handler adds procedure context. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-tranche-lifecycle)
 
@@ -316,7 +346,7 @@ For example, assume two open MAIN rows for tranche 1 have 100 and 50 unpaid, and
 
 LOAN_API.GET_PLAN_PAYMENT_AMOUNT delegates here with P_TRANCHE_NO = NULL when the contract's tranche flag is Y. The standard and tranche tables are distinct. This query returns scheduled outstanding debt, not an accounting balance or executed collection. No direct DML, COMMIT, ROLLBACK or local exception handler.
 
-**Source reference:** supplied LOAN_TRANCHE_API Body, lines 4472–4506 (October 2026 source baseline).
+**Source reference:** supplied current LOAN_TRANCHE_API Body lines 4473–4506; Specification lines 52–56.
 
 **Signature**
 
@@ -352,7 +382,31 @@ function get_plan_payment_amount(p_doc_no     in varchar2,
 
 **Description**
 
-Finds the first **future** payment-plan date for the requested loan/tranche, considering only open schedule entries whose configured account group is MAIN or INT and which have payment-plan support enabled. With `NO_ZERO` (the default), the date search requires a positive scheduled amount; `WITH_ZERO` also allows zero amounts. It then sums the MAIN and INT `PAYMENT_AMOUNT` values on that selected date and returns zero if no matching entries exist. This is the first qualifying installment, not an average across all installments.
+Returns the combined scheduled principal and interest amount on the earliest qualifying future tranche-plan date. It is an installment accessor, not an annuity formula.
+
+##### 1. Determine the first qualifying future date
+
+Capture GLBL.GETSYSDATE. Search LOAN_TRANCHE_PAYMENT_PLAN joined to LOAN_ACC_TYPES_PR by account type, requiring exact document, optional tranche filter TRANCHE_NO = NVL(P_TRANCHE_NO,TRANCHE_NO), account group MAIN or INT, HAS_PAYMENT_PLAN_YN = Y and IS_CLOSED = N. Require PLAN_DATE strictly greater than the logical date.
+
+| P_RETURN_TYPE | Date-search amount condition |
+|---|---|
+| NO_ZERO (default) | NVL(PAYMENT_AMOUNT,0) > 0 |
+| WITH_ZERO | NVL(PAYMENT_AMOUNT,0) >= 0 |
+| Other or NULL | Neither condition matches |
+
+Choose MIN(PLAN_DATE) across qualifying rows. This filter considers the original scheduled amount, not unpaid outstanding amount. Explicit NULL tranche combines eligible non-NULL tranche numbers in the date search.
+
+##### 2. Sum the selected installment
+
+On the selected date, sum PAYMENT_AMOUNT across all matching open MAIN/INT plan rows with payment-plan support. The outer query does not repeat the NO_ZERO/WITH_ZERO amount condition, so zero or negative rows on that selected date may contribute. No deduction of PAID_AMOUNT or nonnegative clamp is applied. When the sum is NULL, return zero.
+
+For example, suppose the earliest future date has principal 100 and interest 10, of which principal 20 is already paid. The returned combined scheduled amount is 110, not the outstanding amount 90. If the earlier date contains only zero-amount rows, NO_ZERO may select a later date, while WITH_ZERO can select the zero date. These are illustrative inputs.
+
+##### 3. Effects
+
+No direct DML, COMMIT, ROLLBACK or local exception handler. See [get_plan_payment_amount](#get-plan-payment-amount) for the distinct due-outstanding aggregate, and [LOAN_API.get_Annuity_Amount](../loan-api/api-reference.md#get-annuity-amount) for the standard-loan accessor.
+
+**Source reference:** supplied current Body lines 2833–2865; Specification lines 120–123.
 
 **Signature**
 
@@ -367,15 +421,15 @@ Function get_Annuity_Amount(p_Doc_No      In Varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Doc_No` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_return_type` | IN | Controls annuity result selection (default NO_ZERO). |
+| `p_Doc_No` | IN | Exact loan document |
+| `p_tranche_no` | IN | Optional exact tranche selector; NULL combines qualifying non-NULL tranche identifiers |
+| `p_return_type` | IN | NO_ZERO searches positive scheduled amounts; WITH_ZERO also permits zero; outer sum includes all qualifying rows on selected date |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** NUMBER combined scheduled MAIN/INT installment on earliest qualifying future date; zero for NULL aggregate.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, GLBL.GETSYSDATE. See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 2832–2865.*
+**Errors:** No explicit business error; query errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-schedules)
 
@@ -690,7 +744,7 @@ These examples fix the result of CALCULATE_DATE for illustration and are not exe
 
 Returns the operation code or NULL. No direct DML, journal operation, COMMIT or ROLLBACK occurs. The caller prepares a queue and performs any later posting. Negative balances invoke R; errors from the delegated date calculation propagate without a local handler.
 
-**Source reference:** supplied LOAN_TRANCHE_API Body, lines 12–104 (October 2026 source baseline).
+**Source reference:** supplied current LOAN_TRANCHE_API Body lines 13–104; Specification lines 33–46.
 
 **Signature**
 
@@ -781,7 +835,61 @@ Procedure do_overdue_transit_operation(p_min_id     number default null,
 
 **Description**
 
-Processes active tranche-enabled loans with `IS_PEN_CALC_ON_INT = 'Y'` and maturity on or after the calculation date. For enabled conversions it resolves a unique `PENDING` product schedule, creates schedule output, and derives the overdue principal cap. It compares overdue principal against overdue interest/cap, logs pre-change tranche and plan state, moves amounts between MAIN and OVD_MAIN, allocates overdue plan amounts by outstanding overdue-interest dates, posts debit/credit entries via `LOAN_API`, records history, then calls `do_plan_control`.
+Reconciles overdue principal with overdue interest and, when pending schedule conversion is enabled, a calculated principal-installment cap. It moves signed principal amounts between regular and overdue buckets, updates the tranche plan, and posts the corresponding loan-level accounting operation.
+
+##### 1. Candidate selection
+
+Resolve the caller for OVD_AMOUNT_CORRECTION during local initialization. Select active KRD_TEKLIF_DETAY contracts joined to PKRD_TURKOD_PR by product code. Require KDATE IS NULL, IS_PEN_CALC_ON_INT = Y, WITH_TRANCHE_INFO_YN = Y and BITME_TAR >= P_DATE. P_DOC_NO is an optional selector using equality to NVL.
+
+Within each loan select LOAN_TRANCHE_INFO rows where TRANCHE_NO = MAIN_TRANCHE_NO, excluding rows for which OVD_MAIN_AMOUNT < OVD_INT_AMOUNT and MAIN_AMOUNT = 0. The NOT condition does not normalize NULL operands. Reject more than one selected main tranche through R. The effective interest rate is NVL(tranche INT_RATIO, contract FAIZ_ORAN), overridden to zero when PLAN_INT_POSTING_TYPE = ON_DUE_DAY.
+
+##### 2. Resolve pending conversion and principal cap
+
+For HAS_SCHEDULE_CONVERSION = Y, require exactly one PKRD_ODETIP_PR record for the product FID with HAS_SCHEDULE_CONVERSION = Y and SCHEDULE_CONVERSION_TYPE = PENDING. Load its corresponding LOAN_SCHEDULE_TYPES row. Missing or ambiguous configuration invokes R.
+
+When conversion is enabled and MAIN_AMOUNT + OVD_MAIN_AMOUNT > 0, obtain the latest plan date for the main tranche. Determine the next payment date through CALCULATE_DATE(NEXT_PYMT_DATE, ADD_MONTHS(contract conversion date,1), NULL, tranche maturity, payment day). Call LOAN_API.CREATE_SCHEDULE with the latest plan date as begin date, the derived payment date for both principal and interest, total principal (regular plus overdue), the effective rate, tranche convention, configured grace/periods and stop intervals returned by LOAN_API.GET_STOP_RATIO_INFO. The first principal installment in ODEME_PLAN_TMP becomes the overdue principal cap; the scalar lookup requires a unique first-date row.
+
+Otherwise the cap is the current overdue interest amount. No separate positive-cap normalization is applied.
+
+##### 3. Signed principal correction
+
+Calculate target = LEAST(OVD_INT_AMOUNT, calculated cap), difference = OVD_MAIN_AMOUNT - target.
+
+| Difference | Correction C |
+|---|---|
+| Negative | LEAST(MAIN_AMOUNT, ABS(difference)) |
+| Positive | -difference |
+| Zero | 0 |
+
+The new regular principal is MAIN_AMOUNT - C; new overdue principal is OVD_MAIN_AMOUNT + C. A positive C moves regular principal into overdue; a negative C reverses that direction. The positive transfer cannot exceed the selected regular principal, but the code does not independently normalize all operands.
+
+For example, regular principal 500, overdue principal 40 and target 100 give C = 60, resulting in 440 regular and 100 overdue. If overdue principal is 140 with target 100, C = -40, returning 40 to regular principal. These are illustrative calculations, not database execution results.
+
+##### 4. Snapshot and tranche history
+
+Allocate a transaction FID for the loan, snapshot LOAN_TRANCHE_INFO and LOAN_TRANCHE_PAYMENT_PLAN using TABLE_LOG_OPERATION in LOGGING mode, then call CREATE_TRANCHE_HISTORY with I, principal delta -C and overdue-principal delta C. These steps run even when C is zero. The history procedure applies the signed changes to the stored tranche balances and closes relevant interest residuals on nonzero principal changes.
+
+Resolve the MAIN, OVD_MAIN and OVD_INT account types through LOAN_API.GET_ACC_TYPE_BY_STATUS, from NORM to current status.
+
+##### 5. Reconcile scheduled amounts
+
+Update the latest MAIN plan date to scheduled amount = NVL(paid,0) + new regular principal; set IS_CLOSED to N when that resulting amount is positive, otherwise Y. Close earlier OVD_MAIN rows without a corresponding same-date positive outstanding OVD_INT row by reducing their scheduled amount to paid.
+
+If the new overdue principal is positive, iterate open OVD_INT rows in ascending plan date. Allocate the lesser of the outstanding interest row and remaining overdue principal to its same-date OVD_MAIN row, plus any already paid principal. Insert a corresponding OVD_MAIN row when none exists, resetting paid amount, overdue date and transit date as shown in the body. The loop's remaining amount is reduced by the cursor record's outstanding amount; in the insertion branch that record has already been modified to the allocated amount. Close later OVD_MAIN rows after the last processed date. A positive undistributed remainder invokes R.
+
+Several plan updates use the original P_DOC_NO parameter rather than the selected loan document, while other predicates use tranche number alone. Explicit NULL document input can select multiple contracts but does not make those equality-based updates match their rows. The last-plan-date variable is not explicitly reset for each candidate. These are source-observed scope differences, not tested production defects.
+
+##### 6. Accounting and loan history
+
+Only when C is nonzero, join CS_ACCOUNT for the mapped regular and overdue principal accounts by loan document. For positive C, debit OVD_MAIN and credit MAIN; for negative C, debit MAIN and credit OVD_MAIN with ABS(C). If entries exist, call LOAN_API.DO_JOURNAL_ENTRY with POST and EOD flag Y, then LOAN_API.CREATE_LOAN_HISTORY in I mode for OVD_AMOUNT_CORRECTION, including CALLER_TX_FID in additional information. The original caller FID links the correction to the originating operation.
+
+The tranche history and snapshot happen before the nonzero accounting gate. No explicit assertion requires a journal pair to exist. Finally call DO_PLAN_CONTROL for the selected document, using its default logical date rather than P_DATE.
+
+##### 7. Transaction scope
+
+No explicit COMMIT, ROLLBACK or outer exception handler. Schedule generation has its own autonomous log, while snapshot, tranche updates and loan accounting are coordinated through delegates. The caller must establish transaction consistency. The procedure does not establish that all delegated posting requests succeed.
+
+**Source reference:** supplied current LOAN_TRANCHE_API Body lines 312–703; Specification lines 48–50.
 
 **Signature**
 
@@ -795,15 +903,13 @@ procedure ovd_amount_correction(p_date          in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_caller_tx_fid` | IN | Originating transaction identifier for audit linkage. |
+| `p_date` | IN | Reference date for maturity eligibility and correction history; final plan control uses its default date |
+| `p_doc_no` | IN | Optional initial loan selector; some later plan updates use exact equality to this input |
+| `p_caller_tx_fid` | IN | Original transaction FID stored as CALLER_TX_FID in loan-level history |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, PKRD_ODETIP_PR, LOAN_SCHEDULE_TYPES, LOAN_TRANCHE_INFO, LOAN_TRANCHE_PAYMENT_PLAN, ODEME_PLAN_TMP, CS_ACCOUNT, TRN_BROKER, LOAN_API; [calculate_date](#calculate-date), [create_tranche_history](#create-tranche-history), [table_log_operation](#table-log-operation), [do_plan_control](#do-plan-control). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 311–703.*
+**Errors:** Missing/duplicate conversion configuration, multiple selected main tranches or an unallocated overdue-principal remainder invokes R; delegated errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-overdue-and-transit)
 
@@ -851,7 +957,50 @@ function get_loan_info(p_doc_no in varchar2)
 
 **Description**
 
-Computes configured overdue or payment date. Reads LOAN_TRANCHE_PERIODS rules; derives date using processing/plan date, grace period, loan maturity and payment day. p_configure_date determines final payment-day adjustment; unsupported types cause errors.
+Calculates a date by applying a sequence of period tokens, optional configured dynamic rules, payment-day alignment and maturity constraints. It is used by tranche scheduling and overdue/transit classification.
+
+##### 1. Initialize and validate configuration mode
+
+Initialize working date from P_TRN_DATE and working grace end from P_GRACE_END_DATE. Supported non-NULL modes are PYMT_DATE, LOAN_END_DATE, END_DATE and NONE. Invalid non-NULL input invokes R; NULL is not explicitly rejected by NOT IN. The error message omits LOAN_END_DATE even though that value is accepted.
+
+##### 2. Period token evaluation
+
+Iterate IN_LIST(P_PERIOD_TYPE). Each token may end with a vertical-bar character, which is removed and disables payment-day alignment for that token. Apply the following case-sensitive rules:
+
+| Token | Calculation |
+|---|---|
+| Y followed by digits | ADD_MONTHS(working date, years × 12) |
+| M followed by digits | ADD_MONTHS(working date, months) |
+| D followed by digits | Working date plus indicated days |
+| Digits only | Advance one day at a time until day-of-month equals token |
+| Other | Load one LOAN_TRANCHE_PERIODS record by PERIOD_TYPE; execute its RESULT_FUNCTION dynamically |
+
+The configured dynamic block receives four IN binds (working date, payment day, working grace end and loan maturity) and one OUT bind (result date). It can implement rules not inferable from the package alone, such as configured NEXT_PYMT_DATE. Missing or duplicate configuration or dynamic execution failure invokes R.
+
+##### 3. Apply date mode after each token
+
+| P_CONFIGURE_DATE | Payment-day alignment | Maturity cap |
+|---|---|---|
+| PYMT_DATE | Yes, when enabled | No |
+| END_DATE | Yes, when enabled | LEAST(result, maturity) |
+| LOAN_END_DATE | No | LEAST(result, maturity) |
+| NONE | No | No |
+
+Payment-day alignment requires NVL(L_EXC.CHECK_PYMT,Y) = Y and no trailing-bar opt-out; it advances the result day by day until the requested day-of-month is reached. The local rule record L_EXC is loaded only for configured tokens and is not cleared for subsequent built-in tokens, so a prior configured CHECK_PYMT may affect their alignment.
+
+After each token assign its result to both working date and working grace end. The sequence is taken from IN_LIST; the cursor does not specify ORDER BY.
+
+For example, with a starting date of 10 January, token D5 and payment day 20, NONE returns 15 January, whereas PYMT_DATE aligns to 20 January when alignment is enabled. With maturity 18 January, END_DATE caps that aligned result at 18 January.
+
+##### 4. Final END_DATE adjustment
+
+If mode is END_DATE, returned day differs from P_PYMT_DAY, the original token string contains the exact comma-delimited END_DATE token, and result is later than P_TRN_DATE, adjust again. If its day exceeds the payment day, return month start + payment day - 1; otherwise use GREATEST(previous month start + payment day - 1, P_TRN_DATE). The source does not reapply the maturity cap afterward.
+
+##### 5. Input assumptions and output
+
+Return the final result date; an empty token result can leave it NULL. The numeric-token and payment-day loops have no explicit validation of the 1–31 range or termination guard, and valid days such as 31 can move into a later month. The algorithm does not independently apply a holiday calendar. No direct DML, COMMIT or ROLLBACK; dynamic-rule effects are outside the supplied implementation. Examples are illustrative, not runtime tests.
+
+**Source reference:** supplied current Body lines 2866–2969; Specification lines 125–131.
 
 **Signature**
 
@@ -869,18 +1018,18 @@ function calculate_date(p_period_type    varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_period_type` | IN | Configured rule for calculating the date. |
-| `p_trn_date` | IN | Operation transaction date. |
-| `p_grace_end_date` | IN | End of grace period. |
-| `p_loan_end_date` | IN | Loan maturity date. |
-| `p_pymt_day` | IN | Configured payment day. |
-| `p_configure_date` | IN | Date normalization mode (default PYMT_DATE). |
+| `p_period_type` | IN | Period token sequence; built-in Y/M/D/numeric tokens or configured rule; trailing vertical bar disables alignment |
+| `p_trn_date` | IN | Initial working date |
+| `p_grace_end_date` | IN | Initial grace end; replaced by each token result |
+| `p_loan_end_date` | IN | Maturity forwarded to configured rule and used by capped modes |
+| `p_pymt_day` | IN | Day-of-month used by optional forward alignment |
+| `p_configure_date` | IN | PYMT_DATE, LOAN_END_DATE, END_DATE or NONE; defaults to PYMT_DATE |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** DATE calculated from the token sequence and configured adjustment mode.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** LOAN_TRANCHE_PERIODS, IN_LIST, configured RESULT_FUNCTION dynamic SQL. See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 2865–2969.*
+**Errors:** Invalid non-NULL mode, configured rule lookup or dynamic execution failure invokes R; invalid dates or day values can fail or prolong loops. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-dates-and-loan-lookup)
 
@@ -975,7 +1124,60 @@ Records tranche movements and restores transaction-related state.
 
 **Description**
 
-For `I`/`U`, inserts a row in `LOAN_TRANCHE_OPERATION_HISTORY`; for `D`, deletes matching transaction/tranche history. It then applies signed amount changes to the related `LOAN_TRANCHE_INFO` balance buckets (including MAIN, transit, INT, overdue and penalty buckets). If a principal base changes it opens/closes corresponding interest-difference tracking through `LOAN_API.loan_int_diff_operation`. Missing tranche number and unsupported transaction modes are rejected.
+Maintains tranche-level operation history and signed balance changes. Unlike loan-level history reconstructed from posted journal lines, this procedure receives its monetary movements directly from its caller.
+
+##### 1. History mode
+
+| P_TRN_TYPE | History effect |
+|---|---|
+| I or U | INSERT one LOAN_TRANCHE_OPERATION_HISTORY row with supplied amounts, date, FID, operation, document, tranche and EOD/SOD marker |
+| D | DELETE rows matching TX_FID and TRANCHE_NO |
+| Other or NULL | Enters the same DELETE branch initially; later mode validation invokes R |
+
+Both I and U insert; U is not a history-row UPDATE. The deletion predicate does not include document, operation or date. FID is inserted as NULL, with identifier generation dependent on target schema. The GLBL_TRANSACTION validation block is commented out. P_LP_MAIN_AMOUNT is declared but not written by the active INSERT or balance UPDATE. P_PEN_MAIN_AMOUNT_REAL is written to history only.
+
+##### 2. Apply signed balance changes
+
+For all modes, update LOAN_TRANCHE_INFO by TRANCHE_NO alone. For each of the ten balance fields listed below, new balance = NVL(existing balance,0) + NVL(input delta,0).
+
+| Input delta | Tranche balance column |
+|---|---|
+| P_MAIN_AMOUNT | MAIN_AMOUNT |
+| P_MAIN_TRS_AMOUNT | MAIN_TRS_AMOUNT |
+| P_INT_AMOUNT | INT_AMOUNT |
+| P_INT_TRS_AMOUNT | INT_TRS_AMOUNT |
+| P_OVD_MAIN_AMOUNT | OVD_MAIN_AMOUNT |
+| P_OVD_INT_AMOUNT | OVD_INT_AMOUNT |
+| P_OVD_CALC_INT_AMOUNT | OVD_CALC_INT_AMOUNT |
+| P_TRS_CALC_INT_AMOUNT | TRS_CALC_INT_AMOUNT |
+| P_PEN_MAIN_AMOUNT | PEN_MAIN_AMOUNT |
+| P_INT_VIRT_AMOUNT | INT_VIRT_AMOUNT |
+
+Return DOC_NO into a local variable, and invoke R when no row was updated. There is no explicit comparison of that returned document to P_DOC_NO, no independent nonnegative-balance check, and no automatic inversion of the input delta on D.
+
+For example, a regular principal balance of 500 with delta -60 and overdue principal 40 with delta +60 becomes 440 and 100. A caller reversing that change must supply +60 and -60 respectively; merely changing mode to D does not invert the arithmetic.
+
+##### 3. Calculation-access date
+
+Leave a NULL LAST_CALC_ACCESS_DATE as NULL. When it was non-NULL and P_NULL_CALC_ACCESS = Y, set it to GLBL.GETSYSDATE - 1. Otherwise preserve the existing date. The flag does not literally set a non-NULL date to NULL, nor does the change use P_TRN_DATE as its reference.
+
+##### 4. Interest residual lifecycle
+
+For modes I and U, invoke LOAN_API.LOAN_INT_DIFF_OPERATION with CLOSE whenever the relevant signed principal delta is nonzero. For D, use OPEN under the same delta conditions.
+
+| Nonzero delta | Source account | Residual account(s) |
+|---|---|---|
+| MAIN | MAIN | INT |
+| MAIN_TRS | MAIN_TRS | TRS_CALC_INT |
+| OVD_MAIN | OVD_MAIN | OVD_CALC_INT, PEN_MAIN |
+
+Pass the tranche number as the delegated P_DOC_NO, the supplied transaction/date/operation, EOD/SOD defaulted to D, NULL payment date, zero plan/current interest, and original amount zero for CLOSE or NULL for OPEN. The output calculation amount is not used further. The residual delegate's OPEN predicate is based on CLOSE_TX_FID; see its own documented scope rather than assuming these account arguments restrict every reopened row.
+
+##### 5. Validation ordering and transaction effects
+
+Unsupported modes reach R only after the history deletion and tranche balance update statements. The procedure has no explicit COMMIT, ROLLBACK or local exception handler. Callers must supply correct signed movements, valid mode, consistent identifiers and rollback handling. The history/balance updates are not an independently verified journal reconciliation.
+
+**Source reference:** supplied current Body lines 704–967; Specification lines 58–77.
 
 **Signature**
 
@@ -1009,10 +1211,10 @@ procedure create_tranche_history(p_trn_date             in date,
 | `p_trn_date` | IN | Operation transaction date. |
 | `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
 | `p_oper_type` | IN | Operation category or operation identifier. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_trn_type` | IN | History change mode (I/U/D) or requested operation mode. |
-| `p_eod_sod` | IN | End/start-of-day processing indicator. |
+| `p_doc_no` | IN | Document stored in inserted history; balance UPDATE is keyed by tranche number alone |
+| `p_tranche_no` | IN | Tranche identifier used in deletion, balance UPDATE and residual calls |
+| `p_trn_type` | IN | I/U insert history; D deletes history; all modes apply supplied signed deltas before final mode validation |
+| `p_eod_sod` | IN | History processing marker; residual delegate defaults NULL to D |
 | `p_main_amount` | IN | Signed change to regular principal balance. |
 | `p_main_trs_amount` | IN | Signed change to principal in transit. |
 | `p_int_amount` | IN | Signed change to regular interest balance. |
@@ -1025,13 +1227,11 @@ procedure create_tranche_history(p_trn_date             in date,
 | `p_int_virt_amount` | IN | Signed change to virtual interest amount. |
 | `p_LP_MAIN_AMOUNT` | IN | Legacy LP principal amount argument; not written to the shown history INSERT or tranche balance UPDATE. |
 | `p_pen_main_amount_real` | IN | Actual penalty amount recorded in operation history; not added to the shown tranche balance UPDATE. |
-| `p_null_calc_access` | IN | If Y, shifts a non-null last calculation access date to the previous logical system day. |
+| `p_null_calc_access` | IN | Y shifts an existing non-NULL access date to logical business date minus one |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_OPERATION_HISTORY, LOAN_TRANCHE_INFO, GLBL.GETSYSDATE, [LOAN_API.loan_int_diff_operation](../loan-api/api-reference.md#loan-int-diff-operation). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 703–967.*
+**Errors:** No matching tranche UPDATE or unsupported mode invokes R; direct DML and residual delegate errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-history-and-reversal)
 
