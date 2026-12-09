@@ -1,0 +1,20 @@
+name: Documentation build
+on:
+  push:
+    branches: [feature/deep-documentation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install documentation dependencies
+        run: python -m pip install "mkdocs==1.6.1" "mkdocs-material==9.6.23"
+      - name: Strict MkDocs build
+        run: mkdocs build --strict
