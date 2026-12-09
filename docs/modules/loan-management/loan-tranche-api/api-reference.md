@@ -1575,7 +1575,48 @@ function calculate_date(p_period_type    varchar2,
 
 **Description**
 
-Looks up the loan's maturity date and product-level overdue minimum amounts in `KRD_TEKLIF_DETAY` and `PKRD_TURKOD_PR`. It chooses the principal or interest threshold from `p_acc_type`, then examines open, nonzero overdue payment-plan amounts joined to tranche configuration and account groups `OVD_MAIN`/`OVD_INT` through the requested date. Each plan date is transformed using `calculate_date` with the tranche overdue-period settings. The query uses a cumulative window sum to identify the applicable earliest overdue date relative to the threshold, rather than merely returning the minimum raw payment-plan date.
+Returns the earliest calculated overdue date at which cumulative outstanding overdue installments exceed the product threshold. If no threshold crossing is found after contractual maturity, an account-balance fallback may return the maturity date. This is a loan-wide calculation across tranches.
+
+##### 1. Resolve maturity and threshold
+
+Select KRD_TEKLIF_DETAY joined to PKRD_TURKOD_PR by product code, requiring exact SENED_NO and WITH_TRANCHE_INFO_YN = Y. The SELECT INTO requires exactly one row. Obtain BITME_TAR and the two product minimum overdue amounts.
+
+| P_ACC_TYPE | Threshold |
+|---|---|
+| OVD_MAIN | OVERDUE_MIN_AMOUNT_MAIN |
+| OVD_INT | OVERDUE_MIN_AMOUNT_INT |
+| Other or NULL | 0 |
+
+The plan query separately requires the selected account group to equal P_ACC_TYPE and belong to OVD_MAIN/OVD_INT, so an unrecognized selector does not become a wildcard. The configured threshold for the recognized groups is not NVL-normalized.
+
+##### 2. Select and transform plan dates
+
+Join LOAN_TRANCHE_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by account type and LOAN_TRANCHE_INFO by both document and tranche. Require the requested document, exact requested overdue group, payment-plan support Y, IS_CLOSED = N, original PLAN_DATE <= P_DATE and nonzero PAYMENT_AMOUNT - NVL(PAID_AMOUNT,0).
+
+For each qualifying row calculate its effective date using CALCULATE_DATE with the tranche's OVERDUE_TYPE, original plan date, grace end, loan maturity and payment day, and configure mode NONE. The query filters original dates before transformation; it does not separately require the calculated date <= P_DATE.
+
+Group by document and calculated date, summing outstanding amounts. Negative outstanding values are not excluded by the nonzero predicate. Aggregate across all tranches; there is no tranche-number selector.
+
+##### 3. Cumulative crossing
+
+Sort grouped dates ascending within the document and compute the cumulative sum of outstanding amounts through the current row. Return MIN(calculated date) among rows for which that sum is strictly greater than the applicable threshold. Equality does not qualify; the threshold is not subtracted from the balance.
+
+For example, assume calculated dates 1 December, 5 December and 8 December with outstanding amounts 30, 20 and 10 respectively and threshold 50. Cumulative amounts are 30, 50 and 60; the returned date is 8 December. The result depends on configured date rules and assumes these calculated dates and amounts.
+
+##### 4. Maturity fallback
+
+Only when P_DATE > BITME_TAR and the threshold-based result is NULL, sum the signed debit-minus-credit balance of payable CS_ACCOUNT records for the requested document, including daily movements.
+
+- For OVD_INT, include groups COM, INT, INT_TRS and OVD_INT.
+- For OVD_MAIN, include MAIN, MAIN_TRS and OVD_MAIN.
+
+If the signed sum is positive, assign BITME_TAR as the overdue date. This fallback uses the actual account rows, not tranche balances; it has no explicit account closure filter and does not take the absolute value of the total. A NULL or nonpositive sum does not trigger it. The strict maturity test excludes the exact maturity date.
+
+##### 5. Effects and use
+
+Return the calculated date, maturity fallback or NULL. No direct DML, COMMIT, ROLLBACK or local exception handler. Missing or ambiguous contract/product configuration and dynamic date-rule failures propagate. This accessor is used for document-wide overdue age in interest/penalty calculations. See [get_pen_info_for_calc](#get-pen-info-for-calc) for a different exposure/age calculation.
+
+**Source reference:** current LOAN_TRANCHE_API Body lines 5627–5710; Specification lines 184–186.
 
 **Signature**
 
@@ -1589,15 +1630,15 @@ Function get_ovd_date(p_doc_no   varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_acc_type` | IN | Account type filter or target account classification. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_doc_no` | IN | Exact tranche-enabled loan document; calculation combines qualifying tranches |
+| `p_acc_type` | IN | Overdue account group OVD_MAIN or OVD_INT; controls threshold and fallback |
+| `p_date` | IN | Inclusive raw plan-date cutoff; strictly after maturity for fallback |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** DATE: earliest calculated threshold-crossing date, maturity fallback, or NULL.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, LOAN_TRANCHE_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, LOAN_TRANCHE_INFO, CS_ACCOUNT; [calculate_date](#calculate-date). See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 5626–5711.*
+**Errors:** Scalar contract/product lookup and delegated date-rule failures propagate; no local exception handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-dates-and-loan-lookup)
 
@@ -1608,7 +1649,52 @@ Function get_ovd_date(p_doc_no   varchar2,
 
 **Description**
 
-Finds first or next repayment date for tranche. Uses plan end/current dates, payment day/frequency, account group, loan maturity and optional closed-plan check to determine the payment start date.
+Determines the next principal or interest payment start date for one tranche. It prefers an existing qualifying future plan row, then derives a fallback date from the supplied original payment date, payment periodicity and effective plan end.
+
+##### 1. Establish working boundaries
+
+Use GLBL.GETSYSDATE as the reference date. Normalize the month increment to GREATEST(NVL(P_PYMT_PERIOD,1),1), so negative, zero and NULL periods use at least one month in the fallback loop.
+
+Find MAX(PLAN_DATE) over all rows for the exact document/tranche strictly after the logical date, defaulting to P_LOAN_END_DATE if no such date exists. The maximum does not restrict account type, closed status or grace flag. An existing future plan can therefore supply an end date different from the passed contractual maturity.
+
+##### 2. Existing-date priority
+
+Find MIN(PLAN_DATE) for the exact document, tranche and account type, strictly after the logical date, with the following eligibility:
+
+| Condition | Qualifying future rows |
+|---|---|
+| NVL(P_PYMT_PERIOD,1) = -1 | No additional closed/grace filter |
+| Other period and P_CHECK_IS_CLOSED = Y | IS_CLOSED = N and IS_GRACE_PAYMENT in (N,Y) |
+| Other period and P_CHECK_IS_CLOSED = N | Any closed status, but IS_GRACE_PAYMENT in (N,Y) |
+| Other period and another/NULL flag | Neither closed-status branch qualifies |
+
+There is no payment-amount filter. Return the earliest matching date immediately, even if P_PYMT_DATE is NULL. The selected date is not compared with the passed maturity or original payment date.
+
+##### 3. Fallback progression
+
+When no qualifying future row exists, a NULL P_PYMT_DATE invokes R with GNI_SYSTEM_GET_PYM_STARTDATE_NULL and the document.
+
+Start at P_PYMT_DATE. In each iteration:
+
+1. If GLBL_FAIZ.DAYS_BETWEEN2(effective plan end, working date, 30/360 AZ) < 5, set the working date to plan end.
+2. Exit if working date equals plan end or is strictly later than the logical date. The local next-existing-date predicate is effectively satisfied because a non-NULL existing date already returned.
+3. Advance with ADD_MONTHS by the normalized period. If the resulting day-of-month exceeds P_PYMT_DAY, subtract the difference in days. Cap the working date with LEAST(working date, effective plan end).
+
+The loop does not explicitly adjust holidays or validate payment-day range, non-NULL maturity or iteration count. Invalid or incomplete inputs may cause arithmetic errors or nontermination.
+
+##### 4. Construct the final date
+
+If the working date equals effective plan end, return that date. Otherwise reconstruct a date in the working month/year: use P_PYMT_DAY when original P_PYMT_DATE < logical date; otherwise use the original payment date's day-of-month. The month/year expression defaults to GREATEST(logical date,original payment date) when the working date is NULL. Any exception in reconstruction assigns LAST_DAY(working date). No final maturity cap is reapplied after this reconstruction.
+
+If the result is strictly earlier than the logical date, invoke R with GNI_SYSTEM_GET_PYM_STARTDATE_SYSDATE. Equality is accepted; NULL does not satisfy the comparison.
+
+Example: with logical date 10 December, a qualifying open INT row dated 15 January is returned directly, regardless of a later original payment date. If no future matching row exists and the fallback starts 15 November with a monthly period, preferred day 15 and maturity sufficiently far ahead, the loop can return 15 December. This assumes the stated calendar values and day-count helper outcome.
+
+##### 5. Output and effects
+
+No DML, explicit COMMIT or ROLLBACK. Only the final date-construction block has a local catch-all fallback; other failures propagate. Compare the corresponding standard-loan accessor in [LOAN_API](../loan-api/api-reference.md#get-pym-startdate); the tranche-specific query and exact future-date behavior must be preserved.
+
+**Source reference:** current Body lines 5712–5815; Specification lines 188–196.
 
 **Signature**
 
@@ -1628,20 +1714,20 @@ Function get_Pym_Startdate(p_Doc_No          In Varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Doc_No` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_pymt_date` | IN | Reference payment date used to calculate the next payment start date. |
-| `p_pymt_day` | IN | Configured payment day. |
-| `p_pymt_period` | IN | Payment periodicity used for the next repayment date. |
-| `p_acc_type` | IN | Account type filter or target account classification. |
-| `p_loan_end_Date` | IN | Loan maturity date. |
-| `p_check_is_closed` | IN | Whether closed payment-plan rows are considered (default Y). |
+| `p_Doc_No` | IN | Exact loan document used in the plan lookups |
+| `p_tranche_no` | IN | Exact tranche number; NULL is not a wildcard |
+| `p_pymt_date` | IN | Original first payment date; required for fallback, not for an existing-date return |
+| `p_pymt_day` | IN | Preferred day for fallback adjustment/reconstruction |
+| `p_pymt_period` | IN | Month increment normalized to at least one; original -1 bypasses closed/grace filter |
+| `p_acc_type` | IN | Exact plan account type for earliest-future lookup |
+| `p_loan_end_Date` | IN | Fallback plan end when no future plan row exists |
+| `p_check_is_closed` | IN | Y requires open rows; N permits any closed status; both require N/Y grace flag unless period -1 |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** DATE: earliest qualifying future plan date or derived payment start date.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, GLBL.GETSYSDATE, GLBL_FAIZ.DAYS_BETWEEN2, GNI_MESSAGE.GET_MESSAGE. See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 5711–5815.*
+**Errors:** Missing fallback start or final date earlier than logical date invokes R. Date reconstruction errors use month-end fallback; other failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-dates-and-loan-lookup)
 
@@ -1895,7 +1981,35 @@ procedure delete_tranche(p_tx_fid number);
 
 **Description**
 
-Reverses tranche operation by transaction ID. Uses tranche master/plan snapshot logs and history rows to restore previous state and reverse transaction-linked movements; delegates deletion where appropriate.
+Reverses selected tranche effects associated with an operation FID through snapshot restoration, explicit interest-history reversal and final physical deletion. This routine is the tranche-level component of reversal, not an independent reversal of all accounting journals.
+
+##### 1. Restore payment-plan snapshots
+
+Select distinct DOC_NO/TRANCHE_NO pairs from LOAN_TRANCHE_PAYMENT_PLAN_LOG where LOG_TX_FID = P_TX_FID. For each pair call TABLE_LOG_OPERATION with LOAN_TRANCHE_PAYMENT_PLAN and RESTORING. The helper deletes matching live rows and copies explicit logged columns. Snapshot existence is established for these selected pairs, but row-level completeness is not validated.
+
+##### 2. Restore tranche master snapshots
+
+Iterate all LOAN_TRANCHE_INFO_LOG records with the same LOG_TX_FID; no GROUP BY or DISTINCT is applied. For each invoke TABLE_LOG_OPERATION with LOAN_TRANCHE_INFO and RESTORING.
+
+The local L_IS_SCHE_RETURNED flag is initialized TRUE and only assigned TRUE again after payment-plan restoration. Consequently the conditional second plan restore inside the master-log loop (IF NOT L_IS_SCHE_RETURNED) is unreachable in the supplied active implementation. A master snapshot without a corresponding plan snapshot does not itself cause plan deletion/restoration through that branch. No explicit log cleanup occurs.
+
+##### 3. Reverse interest-calculation movements
+
+Read every LOAN_TRANCHE_OPERATION_HISTORY row with OPER_TYPE = INT_CALCULATION and TX_FID = P_TX_FID. Call CREATE_TRANCHE_HISTORY in D mode with its stored date/FID/document/tranche/phase, negating all ten regular, transit, overdue, accrued, penalty and virtual balance amounts, plus PEN_MAIN_AMOUNT_REAL. The default null-access flag N is used.
+
+This delegated D mode deletes history by transaction/tranche, adds the supplied signed deltas to the live tranche row and reopens relevant residuals for nonzero principal movements. The source does not skip reversal when a tranche master snapshot has already been restored. Both mechanisms run in the stated order; whether they coexist for a particular operation requires verification of the original logging path. Cursor rows are selected without an ordering guarantee.
+
+For example, a stored interest calculation with INT_AMOUNT 12 passes -12 to the history reversal, decreasing the live interest balance by 12 at that stage. The complete final balance also depends on any prior snapshot restore. No blanket assumption that these two steps always yield the pre-operation balance is made.
+
+##### 4. Final deletion
+
+Always call DELETE_TRANCHE(P_TX_FID). This deletes plan/master rows whose tranche number equals the FID, all history rows with that FID, and LOAN_CATEGORY rows with OP_TX_FID equal to the FID. It can therefore remove a newly created tranche and transaction-linked history for other tranches; it does not itself reverse their balances.
+
+##### 5. Transaction and control boundary
+
+There is no explicit check of NULL FID, original operation state, business date or reversal ordering, and no final plan control, journal reversal, COMMIT, ROLLBACK or exception handler in this wrapper. An unmatched/NULL FID may yield no selected snapshots/history and zero-row deletes. Errors propagate to the caller. See [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history), [delete_tranche](#delete-tranche) and [LOAN_API.do_delete_operation](../loan-api/api-reference.md#do-delete-operation) for the surrounding reversal mechanisms.
+
+**Source reference:** current Body lines 5566–5625; Specification line 182.
 
 **Signature**
 
@@ -1907,13 +2021,11 @@ procedure do_delete_operation(p_tx_fid number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
+| `p_tx_fid` | IN | Original operation FID used to select snapshots/history and as the final tranche/category deletion key |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN_LOG, LOAN_TRANCHE_INFO_LOG, LOAN_TRANCHE_OPERATION_HISTORY; [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history), [delete_tranche](#delete-tranche). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 5565–5626.*
+**Errors:** No explicit local validation or handler; restore, history and deletion failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-history-and-reversal)
 
@@ -1993,7 +2105,113 @@ No parameters.
 
 **Description**
 
-Examines tranche plan consistency and accumulates diagnostic text, rather than changing the schedule. It reads loan and schedule details, compares tranche amounts with plan balances, uses configurable `MAX_INT_DIFF_CORR_AMOUNT` and stop/flow rate intervals for interest comparisons, and returns the combined errors when checks fail. Its local `add_error` logic stops appending after reaching its error-count threshold.
+Performs layered consistency checks between tranche history, tranche master balances, loan accounting balances and repayment schedules. It returns diagnostic text rather than directly updating the plan. This is the tranche-specific control engine; its error codes must not be interpreted using the standard LOAN_API catalog.
+
+##### 1. Initialization and result format
+
+Use P_DATE as reference date. Read MAX_INT_DIFF_CORR_AMOUNT through LOAN_API.GET_GL_VALUE and GLBL.TO_NUMBER#. Initialize a local error counter, a VARCHAR2(10000) message buffer and an interest-projection flag TRUE.
+
+The private ADD_ERROR increments the counter for every diagnostic. It appends details only for counts 1 through 9, each prefixed with its numbered brace marker. The count >= 10 branch stops appending, not validation or counting. A separate SHORT suppression condition includes the constant 1=2 and is inactive. If any errors are collected, prefix the message with Loan[document]-{WTI:Y} has N error(s):. A successful no-diagnostic result is NULL under Oracle empty-string semantics.
+
+##### 2. Load contract and schedule
+
+Load exactly one KRD_TEKLIF_DETAY row by document (no tranche-enable flag in this SELECT). Failure invokes R with E-001. Return empty string immediately for KR_STATUS = A. There is no product 50001 exclusion here.
+
+Load the KRD_ODEME_PLAN header by document; failure invokes R with E-002. Resolve LOAN_SCHEDULE_TYPES by header schedule number. On failure, default MAIN_BY_SCHEDULE and INT_BY_SCHEDULE to Y and collect E-003. Resolve current-status MAIN and INT types from NORM through LOAN_API.GET_ACC_TYPE_BY_STATUS.
+
+##### 3. Always-on reconciliation: history against tranche master
+
+Aggregate the ten movement buckets of LOAN_TRANCHE_OPERATION_HISTORY by tranche number, restricted to numbers present in LOAN_TRANCHE_INFO for the requested document. The history aggregation is not separately filtered by history DOC_NO, date or operation. FULL JOIN to tranche master by tranche number and filter the resulting master document; orphan history without a matching master is not independently diagnosed.
+
+Unpivot corresponding pairs of live balance and history sum for MAIN, OVD_MAIN, INT, OVD_INT, OVD_CALC_INT, PEN_MAIN, MAIN_TRS, INT_TRS, TRS_CALC_INT and INT_VIRT. Compare NVL(balance,0) with NVL(history amount,0); each mismatch produces E-012 with tranche and bucket.
+
+Example: a MAIN live balance of 490 and total recorded MAIN movements of 500 produce a mismatch of -10. This check is independent of schedule flags.
+
+##### 4. Always-on reconciliation: loan accounts against tranche totals
+
+Select nonzero absolute net CS_ACCOUNT balances, including daily credit/debit, linked to the document. Require configured groups MAIN, INT, MAIN_TRS, INT_TRS, OVD_MAIN, OVD_INT or PEN; exclude literal LP_MAIN and NPL_LP_MAIN. Map each account type from current status to NORM. The account-side query does not aggregate multiple account rows of the same mapped type.
+
+Unpivot the ten live tranche buckets and sum by document/type; FULL JOIN to account balances by normalized type and document. Compare each side with NULL normalized to zero. A difference produces E-013 (portfolio-versus-tranche amount). Account and tranche scopes are not identical: the ten tranche buckets can include types that have no selected loan-account row. This is the actual comparison, not a guarantee that every accounting type is included.
+
+These two reconciliation phases execute before the check-type dispatch, so they also execute for an unrecognized or NULL P_CHECK_TYPE.
+
+##### 5. Scope of plan-specific checks
+
+Only ALL, AFTER_INT_CALC and SHORT enter the remaining active checks. The first checks payable CS_ACCOUNT rows with nonzero signed net balance. Resolve each configured base mapping and expected account type for the current loan status; mismatch produces E-006.
+
+Then select document tranches with WITH_PAYMENT_PLAN = Y and a positive sum of the ten live balance buckets. The sum is not NVL-normalized, so NULL fields can prevent qualification.
+
+For each selected tranche, compare the outstanding amount of open plan rows against the corresponding status-mapped tranche balance. Account types must be plan-enabled. Honor the schedule's principal/interest flags. Exclude valid configured calculation account types for INT with BY_RATIO and ON_CREATION posting, or PEN with BY_RATIO. This exclusion depends on LOAN_INT_CALC_PARAMETERS.
+
+For INT group, collect E-007 only when scheduled outstanding exceeds live balance. For other selected groups, collect E-007 on any difference. When the noninterest mismatch is for the mapped MAIN type, disable interest projection. The flag is shared across the entire invocation and is not reset per tranche. A remaining-principal consistency block (E-005) is guarded by constant 1=2 and does not execute.
+
+##### 6. Interest projection prerequisites and date handling
+
+When the shared flag remains TRUE and contract INT_CALC_METHOD = BY_RATIO, initialize per-tranche projection. Start previous calculation date at P_DATE. For AFTER_INT_CALC, increment it by one day and, when M_TATIL_BUL indicates a holiday, replace it with GLBL_TARIH.SONRAKI_ISGUNU. ALL and SHORT do not apply that phase adjustment.
+
+Load stop-rate intervals through LOAN_API.GET_STOP_RATIO_INFO and full flow-rate intervals through GET_FLOW_RATIO_INFO. The flow collection is fetched but is not used in the active projection formula; the rate is NVL(tranche INT_RATIO,contract FAIZ_ORAN). Start remaining principal at the tranche's MAIN_AMOUNT, adding OVD_MAIN_AMOUNT when IS_PEN_CALC_ON_INT = Y and contract maturity is after P_DATE. Start accumulated interest at tranche INT_AMOUNT. These fields are not all explicitly NVL-normalized.
+
+For ON_DUE_DAY, set the cursor tranche rate and local contract rate to zero before projection. The contract record here is local to the function.
+
+Search open mapped INT rows that lack any same-document/tranche/date mapped MAIN row. Each such row produces E-008 and disables the shared projection flag. A matching MAIN row need not itself be open. The disabled flag remains false for later tranches.
+
+##### 7. Project expected interest across plan dates
+
+Iterate mapped MAIN plan rows in date order, including closed rows, with a lower bound equal to the earlier of P_DATE and the earliest prior open MAIN/INT date (default P_DATE).
+
+For each row initialize period interest to zero. Unless AFTER_INT_CALC has a previous calculation date on/after the plan date, calculate:
+
+`Period interest = remaining principal × NVL(tranche rate,contract rate)/100 × GET_FACTOR(previous date,GREATEST(plan date,P_DATE),contract convention)`
+
+The private GET_FACTOR uses the start/end dates and boundaries of stop intervals that contain at least one of these endpoints, creates adjacent segments with LEAD and sums GLBL_FAIZ.DAY_COUNT_BASIS_NEW for segments not wholly contained within a stop interval. A stop interval strictly inside the window may fail to contribute boundaries; an endpoint-containing interval may contribute boundaries outside the original window. Do not treat this helper as a general clipped interval subtraction.
+
+For each corresponding mapped INT row on the same date (no closed filter), apply the next checks. The period-interest accumulator is increased inside this per-interest-row loop, not once independently of the number of matching rows.
+
+##### 8. Interest diagnostics and accumulator updates
+
+| Condition | Active behavior |
+|---|---|
+| Interest grace flag Y | When contract CALC_INT_IN_STOP = N, zero the period calculation; positive scheduled interest produces E-013 (grace meaning) |
+| Closed interest row dated after P_DATE | E-019 |
+| Closed positive interest row on/before P_DATE | Skip later checks for that interest row after accumulator addition |
+| Zero unpaid interest with update type 3 on either MAIN or INT row | Skip comparison and deduction for this row |
+| Interest date on/before P_DATE | E-010 if unpaid scheduled interest exceeds accumulated interest; subtract unpaid amount |
+| ON_DUE_DAY, interest date = P_DATE, positive accumulator after deduction | E-014 for remaining calculated interest |
+| Future interest row | If ON_DUE_DAY reset accumulated interest to zero; compare absolute difference of rounded expected and unpaid amount against configured tolerance, collecting E-011 when exceeded; reset accumulator afterward |
+
+The future branch includes an additional same-date nonzero-difference OR clause in the source, but the preceding date <= P_DATE branch normally handles equality before it can reach this clause. A NULL tolerance does not behave like zero.
+
+After processing associated interest rows, subtract the MAIN row's unpaid amount from remaining principal only when its IS_CLOSED = N. Advance previous date to GREATEST(MAIN plan date,P_DATE).
+
+Illustration: with remaining principal 900, annual rate 12%, one monthly fraction of 1/12, no initial accrued interest or stops, expected interest is 9.00. For a future unpaid interest row of 10.00 and tolerance 0.01, the mismatch produces E-011, assuming preceding validation gates permit projection. This is a conditional arithmetic example, not a runtime test.
+
+##### 9. Diagnostic catalog
+
+| Code | Meaning in LOAN_TRANCHE_API |
+|---|---|
+| E-001 | Contract lookup failed; invokes R |
+| E-002 | Base schedule lookup failed; invokes R |
+| E-003 | Schedule-type lookup failed; flags default to Y |
+| E-005 | Remaining-principal mismatch; disabled by constant condition |
+| E-006 | Nonzero payable accounting balance on incorrect status account type |
+| E-007 | Tranche outstanding plan/balance mismatch (INT only when plan exceeds balance) |
+| E-008 | Open interest row missing same-date principal row |
+| E-010 | Due unpaid interest exceeds calculated accumulator |
+| E-011 | Projected future interest differs beyond tolerance |
+| E-012 | Tranche master bucket differs from summed tranche history |
+| E-013 | Loan accounting balance differs from tranche total; also separately used for positive grace interest |
+| E-014 | Positive unallocated interest remains on exact due date under ON_DUE_DAY |
+| E-019 | Future interest row is closed |
+
+E-013 is reused in two independent checks. No E-009 is emitted by this function. SHORT executes the same active plan-check branch as ALL; it is not a guarantee of a shorter message beyond the shared nine-detail cap.
+
+##### 10. Exception and transaction boundary
+
+The outer WHEN OTHERS returns SQLERRM, replacing rather than appending to any previously accumulated diagnostic. This includes failures raised by initialization helpers that occur in the executable block, and by R in lookup handlers; errors during declaration-time initialization may escape that local handler. The function itself contains no direct DML, COMMIT or ROLLBACK. It does not prove that every loan is valid merely because a particular check is skipped or an input prevents a row from qualifying.
+
+The public [do_plan_control](#do-plan-control) converts a non-NULL returned diagnostic into an application error. Actual data, configuration, runtime query cardinality, helper contracts and error propagation require target Oracle verification.
+
+**Source reference:** current Body lines 5816–6480; Specification lines 198–201.
 
 **Signature**
 
@@ -2008,15 +2226,15 @@ function get_plan_error(p_doc_no     varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_check_type` | IN | Controls the scope of repayment-plan validation (default ALL). |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_doc_no` | IN | Exact document used in history, account, tranche and schedule checks |
+| `p_check_type` | IN | ALL/SHORT enable same active plan checks; AFTER_INT_CALC additionally adjusts projection start; base reconciliations run regardless |
+| `p_date` | IN | Reference date for plan checks and interest projection; base history/account reconciliations use current data without a date filter |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** VARCHAR2: NULL on no collected diagnostic, otherwise counted error details (maximum nine appended), or SQLERRM on caught exception.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_ODEME_PLAN, LOAN_SCHEDULE_TYPES, LOAN_TRANCHE_OPERATION_HISTORY, LOAN_TRANCHE_INFO, CS_ACCOUNT, LOAN_ACC_TYPES_PR, LOAN_ACC_TYPE_MAPPING, LOAN_INT_CALC_PARAMETERS, LOAN_TRANCHE_PAYMENT_PLAN, GLBL, GLBL_FAIZ, GLBL_TARIH, M_TATIL_BUL, LOAN_API; [LOAN_API.get_stop_ratio_info](../loan-api/api-reference.md#get-stop-ratio-info), [LOAN_API.get_flow_ratio_info](../loan-api/api-reference.md#get-flow-ratio-info). See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 5815–6481.*
+**Errors:** Returns collected diagnostics or SQLERRM from the outer handler; declaration-time failures can escape. E-001/E-002 invoke R within the executable block. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-integration-and-validation)
 
@@ -2027,7 +2245,28 @@ function get_plan_error(p_doc_no     varchar2,
 
 **Description**
 
-Validates a tranche-enabled loan's repayment-plan consistency by calling `get_plan_error(p_document_no, p_check_type, p_date)`. If that function returns diagnostic text, it raises an application error via `R`; otherwise it exits without altering the schedule. The tranche version does **not** perform the `LOAN_EOD_CONTROL_EXP` exclusion lookup used in the separate `LOAN_API.do_plan_control` implementation.
+Provides the public enforcement wrapper for tranche consistency diagnostics. It delegates the checks to GET_PLAN_ERROR and invokes the application error helper whenever a non-NULL diagnostic is returned.
+
+##### 1. Forward the control request
+
+Pass P_DOCUMENT_NO, P_CHECK_TYPE and P_DATE unchanged to [get_plan_error](#get-plan-error). Assign the returned value to a local VARCHAR2(4000) variable. The wrapper does not independently select a loan, check WITH_TRANCHE_INFO_YN or validate check mode.
+
+##### 2. Outcome
+
+| Returned result | Wrapper action |
+|---|---|
+| NULL (including Oracle empty string) | Return normally |
+| Non-NULL diagnostic | Invoke R with P_TEXT equal to that diagnostic |
+| Value exceeding local buffer capacity | Assignment may raise a value error before the R call |
+| Propagated exception | No local exception handler |
+
+GET_PLAN_ERROR can also return raw SQLERRM; this is treated in the same manner as a collected business diagnostic. The meaning of its error codes belongs to the tranche-specific catalog.
+
+##### 3. Comparison and effects
+
+Unlike [LOAN_API.do_plan_control](../loan-api/api-reference.md#do-plan-control), this wrapper does not perform the LOAN_EOD_CONTROL_EXP exemption lookup. Direct callers therefore do not obtain that standard wrapper's exemption behavior automatically. There is no direct DML, COMMIT, ROLLBACK or error logging table update in this method. Transaction handling remains with the caller; the exact error contract of R is external.
+
+**Source reference:** current Body lines 6482–6491; Specification lines 203–205.
 
 **Signature**
 
@@ -2041,15 +2280,13 @@ procedure do_plan_control(p_document_no in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_document_no` | IN | Loan document identifier to validate. |
-| `p_check_type` | IN | Controls the scope of repayment-plan validation (default ALL). |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_document_no` | IN | Document forwarded unchanged to tranche GET_PLAN_ERROR |
+| `p_check_type` | IN | Diagnostic scope/phase forwarded unchanged; default ALL |
+| `p_date` | IN | Reference date passed to diagnostic engine; default logical date |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** [get_plan_error](#get-plan-error), R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 6481–6494.*
+**Errors:** Non-NULL returned diagnostic invokes R; oversized diagnostic or propagated exceptions can fail before that call. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-integration-and-validation)
 
