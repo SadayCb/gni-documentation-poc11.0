@@ -18,11 +18,11 @@ It is not a single-screen controller. Multiple banking operations and supporting
 |---|---|
 | Package | `GAIA.LOAN_API` |
 | Technology | Oracle Database / PL/SQL |
-| Public API | **89 declarations:** 45 procedures and 44 functions (overloads counted separately) |
+| Public API | **91 declarations:** 47 procedures and 44 functions (overloads counted separately) |
 | Scope | Shared loan business operations and supporting services |
 | Source of truth | Supplied Package Specification and Package Body |
 | Audience | GNI Software developers, reviewers, and customer technical teams |
-| Documentation status | Draft / Proof of Concept — further business-rule review required |
+| Documentation status | Deep documentation in progress — public inventory reconciled to supplied specification; detailed review and runtime validation pending |
 
 ## Documentation guide
 
