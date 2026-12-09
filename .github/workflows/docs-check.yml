@@ -1,7 +1,7 @@
 name: Documentation build
 on:
   push:
-    branches: [feature/deep-documentation]
+    branches: ['feature/deep-*']
   workflow_dispatch:
 permissions:
   contents: read
