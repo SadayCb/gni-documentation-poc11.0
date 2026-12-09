@@ -1,126 +1,90 @@
-# LOAN_API — Dependencies & Integration Map
+# LOAN_API — Dependencies
 
 [← Back to Overview](README.md)
 
-## Scope
+## Scope and provenance
 
-This register traces **qualified, named package/service references across the previous 89-entry baseline** of the existing [API Reference](api-reference.md). It replaces the former six-row example list with an indexed, cross-method view.
+All 91 public Body sections and eight top-level private helpers were scanned for named qualified code references. This register lists **47 external qualified components** detected after excluding comments and string literals. A component reference can be a subprogram call or a package global/member; it is not proof that the dependency is invoked on every execution path. GAIA-qualified and unqualified references are grouped; explicitly qualified IBS and APEX schema references remain qualified.
 
-**Evidence level:** these are documentation-extracted qualified references. Most names correspond to callable PL/SQL packages, but their deployed object type and exact runtime contract require verification against the target schema. Textual extraction can confuse table aliases and package identifiers; suspicious names are not treated as verified standalone dependencies.
+## Qualified external component register
 
-| Measure | Result |
-|---|---:|
-| Public method entries examined in previous baseline | 89 |
-| Current public API declarations | 91 |
-| Register reconciliation | Pending full source audit; newly documented methods not yet included in totals |
-| Named qualified dependency candidates after obvious-alias filtering | 26 |
-| Static and runtime dependency status | Not independently resolved against deployed database |
-| Internal package calls | Some are linked in the API; complete call graph pending source-level analysis |
-
-## Architecture and dependency domains
-
-```mermaid
-flowchart LR
-    A[APEX / business callers] --> B[GAIA.LOAN_API]
-    C[EOD / SOD orchestration] --> B
-    B --> D[Loan and tranche APIs]
-    B --> E[Banking core utilities]
-    B --> F[Accounting / transactions]
-    B --> G[Calendar and auxiliary integrations]
-    B --> H[(Loan data and configuration)]
-```
-
-## Qualified service and package references
-
-### Loan modules and APEX integration
-
-| Qualified name | Functional responsibility / review note | Referenced by public API |
+| Component | Source-observed members | Public entry points (private helper when applicable) |
 |---|---|---|
-| `APEX_KRD2204_0_API_P` | APEX execution module integration | [do_Auto_Payment](api-reference.md#do-auto-payment), [do_create_tranche](api-reference.md#do-create-tranche) |
-| `APEX_KRD2220_0_API_P` | APEX loan module integration | [do_guarantee_out](api-reference.md#do-guarantee-out), [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close) |
-| `KRD_EOD` | Loan end-of-day and loan lifecycle operations | [do_delete_operation](api-reference.md#do-delete-operation), [do_commission_recognition](api-reference.md#do-commission-recognition) |
-| `KRD2204_0_API` | Loan execution-related integration | [do_create_tranche](api-reference.md#do-create-tranche) |
-| `KRD2220_0_API` | Related loan business operation integration | [do_guarantee_out](api-reference.md#do-guarantee-out), [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close) |
-| `LOAN_CATEGORY_API` | Loan category operations | [change_account_status](api-reference.md#change-account-status) |
-| `LOAN_REPORT_API` | Loan reporting and operation descriptions | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation), [evaluate_limit_amount](api-reference.md#evaluate-limit-amount) |
-| `LOAN_TRANCHE_API` | Tranche-related logging, processing and account/schedule operations | [do_delete_operation](api-reference.md#do-delete-operation), [post_int_amount_to_plan](api-reference.md#post-int-amount-to-plan), [do_Auto_Payment](api-reference.md#do-auto-payment), [get_plan_payment_amount](api-reference.md#get-plan-payment-amount), [get_ovd_date](api-reference.md#get-ovd-date), [get_ovd_date_old](api-reference.md#get-ovd-date-old), [do_create_tranche](api-reference.md#do-create-tranche), [finalize_addtional_process](api-reference.md#finalize-addtional-process), [update_loan_history](api-reference.md#update-loan-history) |
+| `APEX_050000.WWV_FLOW_COLLECTION` | `DELETE_MEMBERS` | [create_schedule](api-reference.md#create-schedule) |
+| `APEX_JSON` | `CLOSE_ARRAY`, `CLOSE_OBJECT`, `FREE_OUTPUT`, `GET_CLOB_OUTPUT`, `GET_COUNT`, `GET_DATE`, `GET_NUMBER`, `INITIALIZE_CLOB_OUTPUT`, `OPEN_ARRAY`, `OPEN_OBJECT`, `PARSE`, `WRITE` | [clear_addtional_data](api-reference.md#clear-addtional-data); [add_additional_group](api-reference.md#add-additional-group) via ADD_ADDITIONAL_MAIN_GROUP; [finalize_addtional_process](api-reference.md#finalize-addtional-process) via END_ADDITIONAL_MAIN_GROUP; [add_additional_group](api-reference.md#add-additional-group); [end_additional_group](api-reference.md#end-additional-group); [add_additional_info (1)](api-reference.md#add-additional-info-1); [finalize_addtional_process](api-reference.md#finalize-addtional-process); [create_loan_history](api-reference.md#create-loan-history); [get_created_schedule](api-reference.md#get-created-schedule) |
+| `APEX_KRD2201_0_API_P` | `INS_KRD2201_0` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_0_COLL_P` | `G_NEW_FID` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_1X_API_P` | `INS_KRD2201_1X` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_1Y_API_P` | `INS_KRD2201_1Y` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_1_API_P` | `INS_KRD2201_1` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_3_API_P` | `INS_KRD2201_3` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_3_COLL_P` | `G_NEW_FID` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2201_4_API_P` | `INS_KRD2201_4` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `APEX_KRD2204_0_API_P` | `DEL_KRD2204_0`, `INS_KRD2204_0` | [do_Auto_Payment](api-reference.md#do-auto-payment); [do_create_tranche](api-reference.md#do-create-tranche) |
+| `APEX_KRD2204_0_COLL_P` | `G_NEW_FID` | [do_Auto_Payment](api-reference.md#do-auto-payment); [do_create_tranche](api-reference.md#do-create-tranche) |
+| `APEX_KRD2204_2_API_P` | `INS_KRD2204_2` | [do_Auto_Payment](api-reference.md#do-auto-payment) |
+| `APEX_KRD2204_7_API_P` | `INS_KRD2204_7` | [do_Auto_Payment](api-reference.md#do-auto-payment) |
+| `APEX_KRD2220_0_API_P` | `INS_KRD2220_0` | [do_guarantee_out](api-reference.md#do-guarantee-out); [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close) |
+| `BLOKE_API` | `BLOKE_KOY_KALDIR` | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out) |
+| `DBMS_OUTPUT` | `PUT_LINE` | [do_journal_entry](api-reference.md#do-journal-entry) |
+| `DBMS_SQL` | `CLOSE_CURSOR`, `COLUMN_VALUE`, `DEFINE_COLUMN`, `DESCRIBE_COLUMNS`, `DESC_TAB`, `EXECUTE`, `FETCH_ROWS`, `IS_OPEN`, `NATIVE`, `OPEN_CURSOR`, `PARSE` | [get_voucher_data_from_query](api-reference.md#get-voucher-data-from-query) |
+| `DBMS_UTILITY` | `FORMAT_ERROR_BACKTRACE` | [create_account](api-reference.md#create-account); [get_annuity_schedule](api-reference.md#get-annuity-schedule); [create_schedule](api-reference.md#create-schedule); [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS; [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) |
+| `GLBL` | `GETSUBE`, `GETSYSDATE`, `SETUN`, `TO_NUMBER#` | [evaluate_limit_amount](api-reference.md#evaluate-limit-amount); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS; [do_int_calculation](api-reference.md#do-int-calculation) via PREPARE_LOANS_FOR_INT_CALC; [get_interest_calc_dates](api-reference.md#get-interest-calc-dates); [do_delete_operation](api-reference.md#do-delete-operation); [get_loan_amount](api-reference.md#get-loan-amount); [get_grace_info](api-reference.md#get-grace-info); [loan_int_diff_operation](api-reference.md#loan-int-diff-operation); [get_gl_acc_from_matrix](api-reference.md#get-gl-acc-from-matrix); [get_offer_id](api-reference.md#get-offer-id); [get_plan_payment_amount](api-reference.md#get-plan-payment-amount); [get_plan_error](api-reference.md#get-plan-error); [get_Annuity_Amount](api-reference.md#get-annuity-amount); [get_Pym_Startdate](api-reference.md#get-pym-startdate); [get_ovd_date](api-reference.md#get-ovd-date); [get_ovd_date_old](api-reference.md#get-ovd-date-old); [do_journal_entry](api-reference.md#do-journal-entry); [recalculate_int_payment_plan](api-reference.md#recalculate-int-payment-plan); [do_plan_control](api-reference.md#do-plan-control); [do_loan_control (1)](api-reference.md#do-loan-control-1); [do_loan_control (2)](api-reference.md#do-loan-control-2); [create_loan_history](api-reference.md#create-loan-history); [do_loan_collateral_out](api-reference.md#do-loan-collateral-out); [do_Auto_Payment](api-reference.md#do-auto-payment); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation); [do_int_calculation](api-reference.md#do-int-calculation); [do_guarantee_out](api-reference.md#do-guarantee-out); [do_commission_recognition](api-reference.md#do-commission-recognition); [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out); [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close); [do_schedule_allignment](api-reference.md#do-schedule-allignment); [do_com_schedule_allignment](api-reference.md#do-com-schedule-allignment); [do_Loan_Delay_Int_Rate_Upd](api-reference.md#do-loan-delay-int-rate-upd); [get_flow_ratio_info](api-reference.md#get-flow-ratio-info); [get_stop_ratio_info](api-reference.md#get-stop-ratio-info); [get_schedule_from_memo](api-reference.md#get-schedule-from-memo); [get_standart_schedule](api-reference.md#get-standart-schedule); [get_special_schedule](api-reference.md#get-special-schedule); [create_schedule](api-reference.md#create-schedule); [create_overdrafts](api-reference.md#create-overdrafts); [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) |
+| `GLBL_BAKIYE` | `ACCOUNT_BALANCE`, `REAL_BALANCE` | [do_Auto_Payment](api-reference.md#do-auto-payment); [do_guarantee_out](api-reference.md#do-guarantee-out); [do_commission_recognition](api-reference.md#do-commission-recognition); [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close) |
+| `GLBL_CCY` | `GET_CUR_RATE`, `TO_CCY_MB` | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out); [do_Auto_Payment](api-reference.md#do-auto-payment) |
+| `GLBL_EOD` | `GETCALLERID` | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out); [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out) |
+| `GLBL_FAIZ` | `DAYS_BETWEEN2`, `DAY_COUNT_BASIS_NEW` | [get_commission_schedule](api-reference.md#get-commission-schedule); [get_amount_for_pen_calc (2)](api-reference.md#get-amount-for-pen-calc-2); [get_Plan_Month_Count](api-reference.md#get-plan-month-count); [get_plan_error](api-reference.md#get-plan-error); [get_Pym_Startdate](api-reference.md#get-pym-startdate); [recalculate_int_payment_plan](api-reference.md#recalculate-int-payment-plan); [do_int_calculation](api-reference.md#do-int-calculation); [get_schedule_from_memo](api-reference.md#get-schedule-from-memo); [get_standart_schedule](api-reference.md#get-standart-schedule); [get_annuity_schedule](api-reference.md#get-annuity-schedule); [get_special_schedule](api-reference.md#get-special-schedule) |
+| `GLBL_FWK` | `GET_USER_NAME` | [do_loan_control (2)](api-reference.md#do-loan-control-2) |
+| `GLBL_HESAP` | `GET_ACCOUNT_PR`, `HESAPNO_AC`, `HESAPNO_KAPA`, `YENI_M2_HESAPNO` | [evaluate_limit_amount](api-reference.md#evaluate-limit-amount); [get_gl_acc_from_matrix](api-reference.md#get-gl-acc-from-matrix); [get_new_acc](api-reference.md#get-new-acc); [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out); [change_account_status](api-reference.md#change-account-status); [create_overdrafts](api-reference.md#create-overdrafts) |
+| `GLBL_NAME` | `GET_CUSTOMER_NOVU_CODE` | [create_account](api-reference.md#create-account) |
+| `GLBL_TARIH` | `AYBASI`, `AYSONU`, `DAYSBETWEEN`, `ONCEKI_ISGUNU`, `SONRAKI_ISGUNU` | [do_int_calculation](api-reference.md#do-int-calculation) via PREPARE_LOANS_FOR_INT_CALC; [get_interest_calc_dates](api-reference.md#get-interest-calc-dates); [get_interest_calc_dates_ex](api-reference.md#get-interest-calc-dates-ex); [get_commission_schedule](api-reference.md#get-commission-schedule); [get_Pym_Startdate](api-reference.md#get-pym-startdate); [is_Payment_Date](api-reference.md#is-payment-date); [create_account](api-reference.md#create-account); [do_int_calculation](api-reference.md#do-int-calculation); [do_commission_recognition](api-reference.md#do-commission-recognition) |
+| `GLOG` | `ASSERT#` | [do_com_schedule_allignment](api-reference.md#do-com-schedule-allignment) |
+| `GNI_MESSAGE` | `GET_MESSAGE` | [get_commission_schedule](api-reference.md#get-commission-schedule); [get_new_acc](api-reference.md#get-new-acc); [get_Pym_Startdate](api-reference.md#get-pym-startdate); [create_account](api-reference.md#create-account); [do_loan_status_control](api-reference.md#do-loan-status-control); [create_schedule](api-reference.md#create-schedule) |
+| `GNI_UTILITY` | `DELETE_BATCH_ERROR`, `HAS_BATCH_ERROR`, `LOG_BATCH_ERROR`, `RUN_TASK` | [do_loan_control (1)](api-reference.md#do-loan-control-1); [do_Auto_Payment](api-reference.md#do-auto-payment); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation); [do_int_calculation](api-reference.md#do-int-calculation) |
+| `IBS.API_CALENDAR` | `GET_WORK_DAY` | [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) |
+| `IBS.API_VISTA` | `P2P_TRANS_VALUE` | [create_overdrafts](api-reference.md#create-overdrafts) |
+| `JSON_OBJECT_T` | `PARSE` | [get_additional_info](api-reference.md#get-additional-info); [reverse_update](api-reference.md#reverse-update) |
+| `KRD2201_0_API` | `JUSTDOIT` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `KRD2204_0_API` | `G_CALLER`, `G_FID`, `G_TXFID`, `JUSTDOIT`, `UPDATE_PAYMENT_PLAN` | [do_Auto_Payment](api-reference.md#do-auto-payment); [do_create_tranche](api-reference.md#do-create-tranche) |
+| `KRD2220_0_API` | `JUSTDOIT` | [do_guarantee_out](api-reference.md#do-guarantee-out); [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close) |
+| `KRD_EOD` | `GET_GL_URUN_HESAP`, `M_FIS_KES`, `TERS_FIS_KES` | [do_delete_operation](api-reference.md#do-delete-operation); [do_commission_recognition](api-reference.md#do-commission-recognition) |
+| `LOAN_CATEGORY_API` | `CHANGE_OV_STATUS` | [change_account_status](api-reference.md#change-account-status) |
+| `LOAN_REPORT_API` | `GET_LOAN_MESSAGE` | [evaluate_limit_amount](api-reference.md#evaluate-limit-amount); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation); [do_int_calculation](api-reference.md#do-int-calculation) |
+| `LOAN_TRANCHE_API` | `DO_CREATE_TRANCHE`, `DO_DELETE_OPERATION`, `DO_TRANCHE_OPERATION`, `GET_OVD_DATE`, `GET_PLAN_ERROR`, `GET_PLAN_PAYMENT_AMOUNT`, `G_LOAN_TRANCHE_TAB`, `OVD_AMOUNT_CORRECTION`, `TABLE_LOG_OPERATION` | [post_int_amount_to_plan](api-reference.md#post-int-amount-to-plan); [finalize_addtional_process](api-reference.md#finalize-addtional-process); [do_delete_operation](api-reference.md#do-delete-operation); [get_plan_payment_amount](api-reference.md#get-plan-payment-amount); [get_plan_error](api-reference.md#get-plan-error); [get_ovd_date](api-reference.md#get-ovd-date); [get_ovd_date_old](api-reference.md#get-ovd-date-old); [update_loan_history](api-reference.md#update-loan-history); [do_Auto_Payment](api-reference.md#do-auto-payment); [do_create_tranche](api-reference.md#do-create-tranche) |
+| `MM_ACCOUNTING#` | `FIS_SIL`, `POST_JOURNAL` | [do_delete_operation](api-reference.md#do-delete-operation); [do_journal_entry](api-reference.md#do-journal-entry); [do_loan_collateral_out](api-reference.md#do-loan-collateral-out) |
+| `OAPI_CUSTOMER` | `TO_DATE_WITH_EXC` | [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS |
+| `PA_API#` | `CREATE_J_WSQL` | [do_journal_entry](api-reference.md#do-journal-entry); [do_loan_collateral_out](api-reference.md#do-loan-collateral-out) |
+| `PH_API` | `GET_PARAMETER` | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out) |
+| `RUHA3H` | `LOG` | [clear_addtional_data](api-reference.md#clear-addtional-data); [add_additional_group](api-reference.md#add-additional-group) via ADD_ADDITIONAL_MAIN_GROUP; [finalize_addtional_process](api-reference.md#finalize-addtional-process) via END_ADDITIONAL_MAIN_GROUP; [add_additional_group](api-reference.md#add-additional-group); [end_additional_group](api-reference.md#end-additional-group); [add_additional_info (1)](api-reference.md#add-additional-info-1); [add_column_update (1)](api-reference.md#add-column-update-1); [finalize_addtional_process](api-reference.md#finalize-addtional-process) |
+| `TRN_BROKER` | `GET_ID`, `REGISTER_EOD`, `SETTXDETAILS`, `SETTXSTATE`, `STARTTX` | [evaluate_limit_amount](api-reference.md#evaluate-limit-amount); [do_journal_entry](api-reference.md#do-journal-entry); [do_loan_control (1)](api-reference.md#do-loan-control-1); [create_loan_history](api-reference.md#create-loan-history); [do_loan_collateral_out](api-reference.md#do-loan-collateral-out); [do_Auto_Payment](api-reference.md#do-auto-payment); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation); [do_int_calculation](api-reference.md#do-int-calculation); [do_guarantee_out](api-reference.md#do-guarantee-out); [do_commission_recognition](api-reference.md#do-commission-recognition); [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out); [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close); [do_create_tranche](api-reference.md#do-create-tranche); [create_overdrafts](api-reference.md#create-overdrafts) via CREATE_OVERDRAFT_LOANS; [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) |
 
-### Shared banking platform services
+## Unqualified utilities and dynamic behavior
 
-| Qualified name | Functional responsibility / review note | Referenced by public API |
-|---|---|---|
-| `GLBL` | Global banking date, branch and session utilities | [do_loan_control](api-reference.md#do-loan-control-2), [get_plan_error](api-reference.md#get-plan-error), [loan_int_diff_operation](api-reference.md#loan-int-diff-operation) |
-| `GLBL_BAKIYE` | Account balance utilities | [do_guarantee_out](api-reference.md#do-guarantee-out), [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close), [do_Auto_Payment](api-reference.md#do-auto-payment), [do_commission_recognition](api-reference.md#do-commission-recognition) |
-| `GLBL_CCY` | Currency and conversion utilities | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out), [do_Auto_Payment](api-reference.md#do-auto-payment) |
-| `GLBL_EOD` | End-of-day context and system transaction routines | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out), [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out) |
-| `GLBL_FAIZ` | Interest calculation utilities | [recalculate_int_payment_plan](api-reference.md#recalculate-int-payment-plan), [get_special_schedule](api-reference.md#get-special-schedule), [get_commission_schedule](api-reference.md#get-commission-schedule), [get_Plan_Month_Count](api-reference.md#get-plan-month-count), [get_Pym_Startdate](api-reference.md#get-pym-startdate), [get_schedule_from_memo](api-reference.md#get-schedule-from-memo), [do_int_calculation](api-reference.md#do-int-calculation), [get_amount_for_pen_calc](api-reference.md#get-amount-for-pen-calc-2) |
-| `GLBL_FUNCTIONS` | Shared business helper functions | [do_journal_entry](api-reference.md#do-journal-entry) |
-| `GLBL_HESAP` | Account configuration and account management helpers | [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out), [change_account_status](api-reference.md#change-account-status), [get_gl_acc_from_matrix](api-reference.md#get-gl-acc-from-matrix), [get_new_acc](api-reference.md#get-new-acc), [evaluate_limit_amount](api-reference.md#evaluate-limit-amount), [create_overdrafts](api-reference.md#create-overdrafts), [do_journal_entry](api-reference.md#do-journal-entry) |
-| `GLBL_NAME` | Lookup of descriptive values | [create_account](api-reference.md#create-account) |
-| `GLBL_TARIH` | Calendar, date and business-day calculations | [create_account](api-reference.md#create-account), [get_account_feature](api-reference.md#get-account-feature), [get_commission_schedule](api-reference.md#get-commission-schedule), [get_Pym_Startdate](api-reference.md#get-pym-startdate), [is_Payment_Date](api-reference.md#is-payment-date), [do_int_calculation](api-reference.md#do-int-calculation), [do_commission_recognition](api-reference.md#do-commission-recognition), [get_interest_calc_dates](api-reference.md#get-interest-calc-dates), [get_interest_calc_dates_ex](api-reference.md#get-interest-calc-dates-ex) |
-| `GLOG` | Application logging | [do_com_schedule_allignment](api-reference.md#do-com-schedule-allignment) |
-| `GNI_MESSAGE` | Application/domain message and user feedback retrieval | [do_loan_status_control](api-reference.md#do-loan-status-control), [create_account](api-reference.md#create-account), [get_new_acc](api-reference.md#get-new-acc), [get_commission_schedule](api-reference.md#get-commission-schedule), [get_Pym_Startdate](api-reference.md#get-pym-startdate) |
-| `GNI_UTILITY` | Operational control and helper processing | [do_loan_control](api-reference.md#do-loan-control-1), [do_Auto_Payment](api-reference.md#do-auto-payment), [do_int_calculation](api-reference.md#do-int-calculation), [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) |
-| `TRN_BROKER` | Transaction identifiers and transaction initiation | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out), [do_guarantee_out](api-reference.md#do-guarantee-out), [do_Loan_Close_With_Collateral_Out](api-reference.md#do-loan-close-with-collateral-out), [do_non_cash_loan_close](api-reference.md#do-non-cash-loan-close), [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan), [do_journal_entry](api-reference.md#do-journal-entry), [create_loan_history](api-reference.md#create-loan-history) |
+The lexical qualified-reference register does not enumerate unqualified routines, schema types or every dynamic dependency. Important examples include R, M#, S#, IN_LIST, ITE, NEXT_WORKING_DATE, SET_DATA_FROM, G_MESG and the schema collection/record types used by schedule functions. Resolve their actual ownership and contract in the target environment. Dynamic SQL uses operation/voucher definitions and mapped table/column metadata; DBMS_SQL and APEX_JSON are significant runtime facilities, not proof of a specific deployment version.
 
-### Accounting and external services
+## Internal service relationships
 
-| Qualified name | Functional responsibility / review note | Referenced by public API |
-|---|---|---|
-| `API_CALENDAR` | Calendar service | [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) |
-| `API_VISTA` | External/service integration | [create_overdrafts](api-reference.md#create-overdrafts) |
-| `MM_ACCOUNTING#` | Accounting service; exact implementation not included | [do_delete_operation](api-reference.md#do-delete-operation), [do_loan_collateral_out](api-reference.md#do-loan-collateral-out), [do_journal_entry](api-reference.md#do-journal-entry) |
-| `PA_API#` | Accounting or payment support; exact role not determined | [do_loan_collateral_out](api-reference.md#do-loan-collateral-out), [do_journal_entry](api-reference.md#do-journal-entry) |
+| Entry point | Internal calls / delegation |
+|---|---|
+| [create_schedule](api-reference.md#create-schedule) | [get_schedule_from_memo](api-reference.md#get-schedule-from-memo), [get_annuity_schedule](api-reference.md#get-annuity-schedule), [get_standart_schedule](api-reference.md#get-standart-schedule) |
+| [do_Auto_Payment](api-reference.md#do-auto-payment) | [get_loan_amount](api-reference.md#get-loan-amount), [generate_allocated_payment_list](api-reference.md#generate-allocated-payment-list); tranche allocation delegated to LOAN_TRANCHE_API |
+| [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) | private queue preparation, [create_account](api-reference.md#create-account), [table_log_operation](api-reference.md#table-log-operation), [do_journal_entry](api-reference.md#do-journal-entry), [create_loan_history](api-reference.md#create-loan-history) |
+| [do_int_calculation](api-reference.md#do-int-calculation) | private grace preparation, [get_interest_calc_dates](api-reference.md#get-interest-calc-dates), [loan_int_diff_operation](api-reference.md#loan-int-diff-operation), [post_int_amount_to_plan](api-reference.md#post-int-amount-to-plan), [do_journal_entry](api-reference.md#do-journal-entry) |
+| [create_journal_entries](api-reference.md#create-journal-entries) | [get_voucher_data_from_query](api-reference.md#get-voucher-data-from-query), [do_journal_entry](api-reference.md#do-journal-entry) |
+| [do_delete_operation](api-reference.md#do-delete-operation) | [reverse_update](api-reference.md#reverse-update), [create_loan_history](api-reference.md#create-loan-history), [do_plan_control](api-reference.md#do-plan-control); tranche and accounting reversal delegated |
+| [UPDATE_PAYMENT_PLAN](api-reference.md#update-payment-plan) | [init_global_variables](api-reference.md#init-global-variables), [create_schedule](api-reference.md#create-schedule), [table_log_operation](api-reference.md#table-log-operation), [create_loan_history](api-reference.md#create-loan-history), [get_plan_error](api-reference.md#get-plan-error) |
 
-### Other named dependencies
-
-| Qualified name | Functional responsibility / review note | Referenced by public API |
-|---|---|---|
-| `RUHA3H` | Qualified call candidate; implementation contract must be verified | [clear_addtional_data](api-reference.md#clear-addtional-data), [add_additional_group](api-reference.md#add-additional-group), [add_additional_info](api-reference.md#add-additional-info-1), [add_column_update](api-reference.md#add-column-update-1) |
-
-## Source-observed additional integrations
-
-The Package Body also contains source-visible Oracle and internal components that may not appear in the method-summary dependency register:
-
-| Component | Responsibility | Scope |
-|---|---|---|
-| `DBMS_SQL` | Dynamic SQL parsing/execution | Voucher and mapped-update processing |
-| `APEX_JSON` / `JSON_OBJECT_T` | JSON document handling | History and additional-information processing |
-| `WWV_FLOW_COLLECTION` | APEX collection infrastructure | Depends on actual call context and APEX runtime |
-| `LOAN_API` internal calls | Service-to-service orchestration | [evaluate_limit_amount](api-reference.md#evaluate-limit-amount) invokes journal and history methods |
-
-**Note:** This list is not proof that every listed Oracle/APEX component is an external deployment prerequisite for all methods. Run `ALL_DEPENDENCIES` in the target schema and inspect dynamic SQL to separate direct and transitive dependencies.
-
-## Dependencies vs database objects
-
-- [Data Model](data-model.md) records table/view access and observed DML.
-- This page records external **qualified code references** and significant runtime facilities.
-- A named routine may be public or private; an indirect call does not prove that a public caller always executes it.
-- Access to a package can require privileges and compatible specification versions, which are not established from the supplied Body alone.
-
-## Oracle metadata verification
+## Target-environment verification
 
 ```sql
 SELECT referenced_owner, referenced_name, referenced_type
-  FROM all_dependencies
- WHERE owner = :schema_name
-   AND name = 'LOAN_API'
-   AND type = 'PACKAGE BODY'
- ORDER BY referenced_owner, referenced_type, referenced_name;
+FROM all_dependencies
+WHERE owner = :schema_name
+  AND name = 'LOAN_API'
+  AND type = 'PACKAGE BODY'
+ORDER BY referenced_owner, referenced_type, referenced_name;
 ```
 
-To examine invalid referenced objects:
-
-```sql
-SELECT d.referenced_owner, d.referenced_name, o.status, o.object_type
-  FROM all_dependencies d
-  LEFT JOIN all_objects o
-    ON o.owner = d.referenced_owner
-   AND o.object_name = d.referenced_name
- WHERE d.owner = :schema_name
-   AND d.name = 'LOAN_API'
-   AND d.type = 'PACKAGE BODY'
- ORDER BY d.referenced_name, o.object_type;
-```
+Check object validity in ALL_OBJECTS, privileges and package specification compatibility; review dynamic SQL and external integration behavior separately. The actual Oracle dependency catalog was not available for this review. See [Data Model](data-model.md) for SQL object references and [Workflows](workflows.md) for selected call sequences.
 
 [← Back to Overview](README.md)
