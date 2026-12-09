@@ -792,8 +792,21 @@ procedure change_account_status(p_doc_no in varchar2,
 
 **Description**
 
-Determines whether a GL account is configured as active or passive. The function looks up the specified account number in `GL_ACCOUNT_DEFINE` and returns the configured classification. A missing or ambiguous matching definition is reported rather than selecting an arbitrary account record.
+Retrieves the stored active/passive classification of a general-ledger account. It is a configuration read, not a classification inferred from account balance or transaction direction.
 
+##### 1. Lookup and returned classification
+
+Select ACTIVE from GL_ACCOUNT_DEFINE where ACCOUNT_NO = P_ACC_NO. Exactly one row must match. Return the stored value unchanged, including NULL if configured that way. The supplied implementation does not translate ACTIVE into labels or validate a fixed set of classification codes.
+
+##### 2. Result cache and dependencies
+
+The function is declared RESULT_CACHE. Oracle can reuse eligible cached results for the same input and invalidates dependent cached results according to its result-cache dependency rules. This does not imply the classification is permanently fixed or independently validated.
+
+##### 3. Errors and effects
+
+Missing account, duplicate account and other lookup errors invoke distinct R messages with the account number. No fallback return is explicitly supplied in the handlers. No DML or transaction control.
+
+**Source reference:** supplied Body lines 2727–2747; Specification line 215.
 
 **Signature**
 
@@ -805,13 +818,13 @@ function get_gl_acc_active_passive(p_acc_no in varchar2) return varchar2 result_
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_acc_no` | IN | Supplied `p_acc_no` input (varchar2) |
+| `p_acc_no` | IN | GL account number matched against GL_ACCOUNT_DEFINE.ACCOUNT_NO |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** Stored ACTIVE classification as VARCHAR2; can be NULL.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GL_ACCOUNT_DEFINE. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing, duplicate or failed account lookup invokes R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -824,9 +837,93 @@ function get_gl_acc_active_passive(p_acc_no in varchar2) return varchar2 result_
 
 **Description**
 
-Resolves a general-ledger account from configured mapping records using the requested base type and loan account type. Where supplied, product code, customer type, term/period and currency are used to narrow or qualify the matching configuration; a loan document can provide additional context for the selection.
+Resolves a GL account using the product/accounting matrix. The method identifies a matrix row from product, customer category, period, currency and principal/overdue base, then selects the column associated with the requested loan account type.
 
-The lookup is intended to return a single applicable account rather than choose arbitrarily among possible configurations. It validates account-type eligibility and reports missing or multiple matching mapping rows. The returned GL account is subsequently used by account-creation or accounting operations; this function itself does not post journal entries.
+##### 1. Resolve the matrix dimensions
+
+P_BASE_TYPE must be MAIN or OVD_MAIN; the NOT IN check does not explicitly reject NULL. Start with the supplied product code, customer type, period and currency.
+
+If P_LOAN_DOC_NO is provided, overwrite all four dimensions from the loan's MAIN account by joining CS_ACCOUNT.ACCOUNT_ID to GL_SEGMENT_DEFINE.FID and GL_SEGMENT_DEFINE.PRODUCT_ID to SP_URUN_PR.FID. Fetch the loan maturity date from KRD_TEKLIF_DETAY separately and obtain the logical business date via GLBL.GETSYSDATE. Both lookups require one row; exceptions invoke R. The supplied base type does not change the MAIN account used to derive these dimensions.
+
+Without a document, the explicit dimensions remain in use and the local maturity/business dates remain NULL.
+
+##### 2. Select exactly one matrix record
+
+Query GL_URUN_HESAP_PR with the following predicates:
+
+| Dimension | Matching rule |
+|---|---|
+| Product | SP_URUN_PR.FK_ID when GET_GL_VALUE('MATRIX_WITH_MAIN_PRODUCT_ID') = 'Y'; otherwise SP_URUN_PR.FID, selected by URUN_KOD |
+| Customer type | MUSTERI_NOVU_LP = resolved customer type |
+| Period | MUDDET_NOVU_LP = resolved period ID |
+| Currency category | URUN_DOVIZ = MV for currency ID 1; XV otherwise (including NULL) |
+| Base | NEZ_HES IS NOT NULL for MAIN; NEZ_HES IS NULL for OVD_MAIN |
+
+The product subquery uses IN, not a first-row preference. Zero or multiple matching matrix records are reported as configuration errors. There is no fallback to a less specific matrix.
+
+##### 3. Account-type mapping
+
+The following groups show every supported account-type selector and its target matrix column. Selectors are used as written in the code, without case normalization.
+
+| P_ACC_TYPE | GL_URUN_HESAP_PR column |
+|---|---|
+| MAIN_RES_EXPENSE | I_FN_HESAP |
+| LIM_RES_EXPENSE | LIM_EHT_GID_HES |
+| MAIN_RES | ADI_EHT_FON |
+| MAIN_PURP_RES | MAQ_EHT_FON |
+| INT_RES | ADI_FAIZ_EHT |
+| PEN_RES | CER_FAIZ_EHT |
+| INT_INCOME | INC_ACC_FOR_EXPIRED or FAIZ_GEL_HES |
+| INT_EXPENSE | FAIZ_GID_HES |
+| PEN_MAIN_INCOME | FAIZ_CER_HES |
+| INT_TRZ | FAIZ_TRZ_HES |
+| FUTURE_INCOME | FUTURE_INCOME |
+| LIM | KR_XATTI_HES |
+| MAIN, OVD_MAIN | HESAP_NO |
+| INT, OVD_INT | FAIZ_OHD_HES |
+| OVD_CALC_INT, PEN_MAIN, PEN_INT | CER_FAIZ_OHD_HES |
+| MAIN_TOP | MAIN_TOP |
+| INT_TOP | INT_TOP |
+| OVD_INT_TOP | OVD_INT_TOP |
+| FROZEN_INT | DON_FAIZ_OHD_HES |
+| FROZEN_PEN_INT | DON_CER_FAIZ_OHD_HES |
+| LP_MAIN | MK_HES |
+| MAIN_TRS | MAIN_TRS |
+| INT_TRS, TRS_CALC_INT | INT_TRS |
+| NPL_MAIN, NPL_MAIN_TRS | UMD_KR_BALANSK_HES |
+| NPL_OVD_MAIN | UMD_TK_BALANSK_HES |
+| NPL_INT, NPL_INT_TRS, NPL_TRS_CALC_INT | UMD_FZ_BALANSK_HES |
+| NPL_OVD_INT | UMD_TKA_BALANSK_HES |
+| NPL_OVD_CALC_INT | UMD_TKH_BALANSK_HES |
+| NPL_PEN_MAIN | UMD_CER_BALANSK_HES |
+| NPL_PEN_INT | UMD_TKV_BALANSK_HES |
+| NPL_FROZEN_INT | UMD_D_FZ_BALANSK_HES |
+| NPL_FROZEN_PEN_INT | UMD_D_TKH_BALANSK_HES |
+| NPL_OVD_INT_TOP | UMD_TKA_TOP_BALANSK_HES |
+| NPL_INT_TOP | UMD_FZ_TOP_BALANSK_HES |
+| NPL_MAIN_TOP | UMD_TK_TOP_BALANSK_HES |
+| NPL_LP_MAIN | UMD_MK_HES |
+| NPL_LP_PART_PYMT | NPL_LP_PART_PYMT |
+| NPL_LP_PART_MAIN | NPL_LP_PART_MAIN |
+| INT_VIRT | INT_VIRT |
+| INT_COM | INT_COM |
+| COM | KOM_OHD_HES |
+| FEE | FEE |
+| OFF_COUNTER_FOR_ACTIVE | GLBL_HESAP.GET_ACCOUNT_PR('COUNTER_FOR_ACTIVE_ACC') |
+
+OFF_COUNTER_FOR_ACTIVE still requires the preceding matrix lookup to succeed, although its returned account comes from the separate parameter accessor.
+
+##### 4. Interest-income maturity rule
+
+For INT_INCOME, use INC_ACC_FOR_EXPIRED when the local logical date is greater than or equal to the loan maturity date. Otherwise use FAIZ_GEL_HES. If no document is supplied, the date comparison is NULL and the ordinary income-account branch is used. For example, assuming the same resolved matrix, a loan maturing on the logical date uses the expired-income column; a future maturity uses the ordinary income column.
+
+##### 5. Return, errors and result-cache considerations
+
+The selected account is returned without an explicit non-NULL check; an empty configured column can therefore yield NULL. An unrecognized account type invokes R. The outer WHEN OTHERS adds document and resolved dimension context plus SQLERRM. No direct DML, COMMIT or ROLLBACK.
+
+The signature includes RESULT_CACHE, while the document-based income selection also depends on GLBL.GETSYSDATE. A business-date change is not an explicit input argument; the cache behavior of that date source and the surrounding dependencies should be considered when validating date-sensitive results. No runtime cache test is claimed.
+
+**Source reference:** supplied Body lines 2749–2935; Specification lines 217–223.
 
 **Signature**
 
@@ -844,19 +941,19 @@ function get_gl_acc_from_matrix(p_product_code in number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_product_code` | IN | Supplied `p_product_code` input (number) |
-| `p_cust_type` | IN | Supplied `p_cust_type` input (number) |
-| `p_period_id` | IN | Supplied `p_period_id` input (number) |
-| `p_currency_id` | IN | Supplied `p_currency_id` input (number) |
-| `p_base_type` | IN | Supplied `p_base_type` input (varchar2) |
-| `p_loan_doc_no` | IN | Supplied `p_loan_doc_no` input (varchar2) |
-| `p_acc_type` | IN | Loan account type |
+| `p_product_code` | IN | Product code for matrix selection; overwritten by MAIN account dimensions when document supplied |
+| `p_cust_type` | IN | Customer classification dimension; overwritten for document lookup |
+| `p_period_id` | IN | Period classification dimension; overwritten for document lookup |
+| `p_currency_id` | IN | Currency identifier; 1 maps to MV, otherwise XV |
+| `p_base_type` | IN | MAIN or OVD_MAIN; controls NEZ_HES predicate |
+| `p_loan_doc_no` | IN | Optional document number for dimension and maturity lookup |
+| `p_acc_type` | IN | Exact account-type selector determining returned matrix column |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 selected GL account number; may be NULL if the configured field is NULL.
 
-**Dependencies:** `GLBL_HESAP` · [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, GL_SEGMENT_DEFINE, SP_URUN_PR, KRD_TEKLIF_DETAY, GL_URUN_HESAP_PR, GLBL, GLBL_HESAP; [get_gl_value](#get-gl-value). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid base/account type, missing or ambiguous dimension/matrix rows and other lookup failures invoke R with context. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1703,8 +1800,33 @@ PROCEDURE UPDATE_PAYMENT_PLAN(
 
 **Description**
 
-Converts a supplied grace-period list into the formatted representation used by repayment-plan processing. The function interprets the period-list values and assembles the corresponding readable or normalized sequence. It performs format conversion rather than querying an existing loan account.
+Normalizes a list of numbered grace periods into sorted, compact ranges. It operates on the supplied list rather than reading loan or schedule records.
 
+##### 1. Parse, deduplicate and order
+
+Pass the input to IN_LIST, convert every returned COLUMN_VALUE to NUMBER, and select distinct numeric values. LEAD ordered by number identifies the next value, defaulting to the current value for the final row. The conversion requires numeric tokens; parsing details depend on IN_LIST.
+
+##### 2. Consecutive-range compression
+
+If the next value minus the current value equals 1, choose a hyphen; otherwise choose a comma. The working L_NUMBER tracks whether a range is open: write its start followed by a hyphen, skip intermediate consecutive values, then write its end followed by a comma and clear the working marker. Nonconsecutive singleton values are written with commas. Remove the trailing comma.
+
+| Example input | Formatted output |
+|---|---|
+| 4,2,1,3,3 | 1-4 |
+| 6,2,4 | 2,4,6 |
+| 9,1,2,3,4,6 | 1-4,6,9 |
+
+These examples assume IN_LIST splits the supplied comma-separated values.
+
+##### 3. Format validation
+
+REGEXP_LIKE checks the result against a digit-only list of single values or hyphen-separated ranges. Negative values and fractional representations do not satisfy the intended format. The routine does not separately enforce a minimum month number of 1 or a loan-term maximum. For empty output the regex condition can be NULL, and IF NOT NULL does not enter the error branch. The input and output working buffers are VARCHAR2(32000).
+
+##### 4. Effects and errors
+
+Invalid non-NULL output invokes R with the supported example formats. Numeric conversion, input parsing and buffer errors are not caught locally. No direct DML or transaction control.
+
+**Source reference:** supplied Body lines 2436–2474; Specification lines 188–189.
 
 **Signature**
 
@@ -1717,13 +1839,13 @@ function get_formatted_grace_from_list(p_period_list in varchar2)
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_period_list` | IN | Supplied `p_period_list` input (varchar2) |
+| `p_period_list` | IN | List of numeric period identifiers consumed by IN_LIST; duplicates are removed |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 compact period list (for example 1-4,6,9); empty output may be NULL.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** IN_LIST, Oracle numeric conversion, LEAD, REGEXP_LIKE. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid formatted result invokes R; parsing and conversion failures can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -1736,8 +1858,36 @@ function get_formatted_grace_from_list(p_period_list in varchar2)
 
 **Description**
 
-Retrieves grace-period information for a specified loan, account type and period-end date. The requested information type controls which grace details are returned. The function uses the loan's repayment and grace configuration to report the portion relevant to the selected period.
+Reports grace-payment information from the standard loan payment plan. The return mode determines whether the function checks a specific payment date or summarizes future qualifying grace rows.
 
+##### 1. Select qualifying payment-plan rows
+
+Read LOAN_PAYMENT_PLAN for the specified DOC_NO and exact ACC_TYPE. Require IS_CLOSED = 'N' and IS_GRACE_PAYMENT = 'Y'. The default account selector A is used literally; this method does not interpret A as a wildcard for all accounts.
+
+For HAS_GRACE, the plan date must equal P_PERIOD_END_DATE. For the other supported modes, the plan date must be strictly after GLBL.GETSYSDATE and strictly before P_PERIOD_END_DATE. Both boundaries are excluded in these modes.
+
+Assign ROW_NUMBER ordered by PLAN_DATE to the selected grace rows, then apply the outer predicate NVL(PAYMENT_AMOUNT,0) = 0. PAID_AMOUNT is not deducted; the subtraction is commented out. Consequently a nonzero scheduled amount that has already been paid in full does not qualify. Row numbers may contain gaps after the outer filter, and tied dates have no additional ordering key.
+
+##### 2. Output modes
+
+| P_INFO_TYPE | Returned VARCHAR2 |
+|---|---|
+| HAS_GRACE | Y when at least one qualifying zero-amount grace row matches the exact date; otherwise N |
+| MONTHS | Comma-separated qualifying row numbers, not actual calendar month numbers |
+| PERIOD | Compact range formatting of those row numbers via GET_FORMATTED_GRACE_FROM_LIST |
+| COUNT | Number of qualifying rows, implicitly converted to text |
+
+The mode is validated against these four exact values. For the list modes, a query with no qualifying rows produces an empty/NULL list; COUNT returns the text representation of zero. PERIOD delegates empty input to the formatting helper. The query's row numbers are assigned over grace rows only, not over all installments.
+
+##### 3. Illustrative example
+
+Assume three future open grace rows of the requested account type fall before the period end and have scheduled amounts of 0, 50 and 0 in date order. Their qualifying row numbers are 1 and 3: MONTHS returns 1,3, PERIOD returns 1,3 and COUNT returns 2 as text. An exact-date HAS_GRACE check for the middle row returns N. This illustrates the code's filtering order rather than an executed database test.
+
+##### 4. Dependencies and transaction effects
+
+Reads the standard LOAN_PAYMENT_PLAN, not the tranche plan, and uses the logical business date. Unsupported non-NULL information modes invoke R; NULL is not explicitly rejected by NOT IN and can reach the end without a return. No local exception handler, direct DML, COMMIT or ROLLBACK.
+
+**Source reference:** supplied Body lines 2476–2521; Specification lines 191–194.
 
 **Signature**
 
@@ -1752,16 +1902,16 @@ function get_grace_info(p_Doc_No          In Varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Doc_No` | IN | Loan document identifier |
-| `p_period_end_date` | IN | Supplied `p_period_end_date` input (date) |
-| `p_acc_type` | IN | Loan account type |
-| `p_info_type` | IN | Supplied `p_info_type` input (varchar2) |
+| `p_Doc_No` | IN | Loan document number matched against LOAN_PAYMENT_PLAN |
+| `p_period_end_date` | IN | Exact date for HAS_GRACE; exclusive upper bound otherwise |
+| `p_acc_type` | IN | Exact plan account type; default A is literal |
+| `p_info_type` | IN | HAS_GRACE, MONTHS, PERIOD or COUNT |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 flag, row-number list, compressed period list or count according to P_INFO_TYPE.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GLBL.GETSYSDATE, LOAN_PAYMENT_PLAN; [get_formatted_grace_from_list](#get-formatted-grace-from-list). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Unsupported non-NULL mode invokes R; lookup/formatting exceptions can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2351,8 +2501,63 @@ procedure get_interest_calc_info(p_last_calc_date       in date,
 
 **Description**
 
-Processes the difference between a loan's calculated interest and the related planned or recorded interest amounts. The operation uses the loan, account type, source account, transaction date, EOD/SOD context and supplied interest values to determine the adjustment. It returns the calculated difference through `P_CALC_AMOUNT` and may apply related interest-difference processing according to the transaction mode.
+Manages sub-cent interest accrual residuals and small payment-date differences, and maintains the corresponding history records. The INS mode returns an adjusted accrual amount, while OPEN and CLOSE manage the lifecycle of existing residual records. This procedure does not itself post accounting journals.
 
+##### 1. Configuration and required inputs
+
+The minimum eligible plan correction is fixed at 0.01. The maximum is obtained from GET_GL_VALUE('MAX_INT_DIFF_CORR_AMOUNT') and converted by GLBL.TO_NUMBER# during local-variable initialization, before the executable body. This lookup occurs even for OPEN and CLOSE.
+
+P_TX_FID, P_DOC_NO, P_ACC_TYPE, P_SOURCE_ACC_TYPE and P_EOD_SOD must not be NULL. The method requires a non-NULL EOD/SOD marker but does not independently restrict it to E/S. Accepted transaction-mode codes are exactly INS, OPEN and CLOSE.
+
+##### 2. INS: replace same-date calculation and collect residuals
+
+Delete existing LOAN_INT_CALCULATION_DIFF_HISTORY rows matching transaction date, document, accrual account type, source account type and EOD/SOD phase. The deletion is not restricted to the current transaction FID or open rows. Then sum RESIDUAL_AMOUNT from all remaining open rows (CLOSE_TX_FID IS NULL) for the document, accrual type and source type. The sum is not filtered by transaction date or EOD/SOD phase and defaults to zero.
+
+Let A = original amount, T = TRUNC(A,2), R = A - T and S = sum of prior open residuals. Initialize the adjusted amount to T and the new residual to R. The following settlement branch is entered when TRUNC(S + R,2) > 0 or P_PAYMENT_DATE is not NULL.
+
+##### 3. Ordinary day: carry fractions into later accruals
+
+When the settlement branch is entered and no payment date is supplied:
+
+- Adjusted accrual = T + TRUNC(S + R,2).
+- New residual = S + R - TRUNC(S + R,2).
+
+For example, A = 10.007 and S = 0.006 gives T = 10.00, total residual 0.013, adjusted accrual 10.01 and remaining residual 0.003. If the combined residual is below 0.01 and no payment date exists, the branch is skipped: the new row retains only its own residual and earlier rows remain open.
+
+##### 4. Payment-date settlement and plan correction
+
+With a non-NULL P_PAYMENT_DATE, add ROUND(S + R,2) to T and set the new residual to zero. The procedure checks only whether the date is non-NULL; it does not compare it to P_TRN_DATE.
+
+When the source account type is MAIN or NPL_MAIN and the planned interest amount is positive, calculate:
+
+`Difference = NVL(P_PLAN_INT_AMOUNT,0) - (NVL(P_INT_AMOUNT,0) + NVL(adjusted accrual,0))`
+
+If ABS(difference) lies inclusively between 0.01 and the configured maximum, add the difference to the adjusted accrual and clamp the result to at least zero. Larger differences, or differences below one cent, do not adjust the amount. The computed difference is still retained for the history insert.
+
+For example, with current accumulated interest 90.00, adjusted accrual 9.98, plan interest 100.00 and configured maximum 0.05, the difference is 0.02 and the resulting accrual is 10.00. With a maximum of 0.01, the same 0.02 difference is not applied. These are illustrative examples.
+
+##### 5. Residual closure and history insert
+
+After either settlement path, recursively call this procedure in CLOSE mode with operation type INT_DIFF_OPERATION and the same transaction FID. This marks all currently open history rows for the document/account/source combination as closed.
+
+The subsequent validation rejects negative original, residual, calculated, summed residual, planned interest or current interest amounts through R. Because deletion and possible closure occur earlier, the surrounding transaction must handle failures atomically.
+
+Insert a history record if NVL(original,0) + NVL(residual,0) + NVL(adjusted accrual,0) is nonzero. Store the original, separately truncated, residual and calculated amounts together with operation, transaction and account context, payment date, plan amount, accumulated interest and difference. For a payment-date row CLOSE_TX_FID is set to the literal 1, not the current FID; otherwise it is NULL.
+
+##### 6. OPEN and CLOSE modes
+
+| Mode | Rows affected | Update |
+|---|---|---|
+| OPEN | All rows whose CLOSE_TX_FID equals P_TX_FID | Set CLOSE_TX_FID to NULL; replace OPER_TYPE |
+| CLOSE | Open rows matching DOC_NO, ACC_TYPE and SOURCE_ACC_TYPE | Set CLOSE_TX_FID to P_TX_FID; replace OPER_TYPE |
+
+OPEN does not additionally filter document, account, date or phase. CLOSE does not restrict date or phase. Neither branch calculates a monetary accrual; both return zero through P_CALC_AMOUNT, since the local calculation amount starts at zero.
+
+##### 7. Output and transaction boundary
+
+P_CALC_AMOUNT is an OUT parameter set to NVL(local adjusted amount,0), not the plan difference itself. INS performs DELETE, potentially UPDATE through recursive CLOSE, and INSERT; OPEN/CLOSE perform UPDATE. There is no explicit COMMIT, ROLLBACK or local exception handler. Journal posting and transaction completion are handled by callers such as DO_INT_CALCULATION.
+
+**Source reference:** supplied Body lines 2573–2725; Specification lines 201–213.
 
 **Signature**
 
@@ -2376,23 +2581,23 @@ procedure loan_int_diff_operation(p_trn_date        in date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_trn_date` | IN | Supplied `p_trn_date` input (date) |
-| `p_oper_type` | IN | Operation type selector |
-| `p_trn_type` | IN | Transaction direction/type selector |
-| `p_doc_no` | IN | Loan document identifier |
-| `p_acc_type` | IN | Loan account type |
-| `p_source_acc_type` | IN | Supplied `p_source_acc_type` input (varchar2) |
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_original_amount` | IN | Supplied `p_original_amount` input (number) |
-| `p_eod_sod` | IN | EOD/SOD processing selector |
-| `p_payment_date` | IN | Supplied `p_payment_date` input (date) |
-| `p_plan_int_amount` | IN | Supplied `p_plan_int_amount` input (number) |
-| `p_int_amount` | IN | Supplied `p_int_amount` input (number) |
-| `p_calc_amount` | OUT | number value populated by the operation |
+| `p_trn_date` | IN | Calculation transaction date; participates in the INS replacement key |
+| `p_oper_type` | IN | Operation label stored in inserted or updated history |
+| `p_trn_type` | IN | INS, OPEN or CLOSE |
+| `p_doc_no` | IN | Loan document identifier; required |
+| `p_acc_type` | IN | Accrual account type; required |
+| `p_source_acc_type` | IN | Source account type used for grouping residuals; required |
+| `p_tx_fid` | IN | Transaction FID used for history and closure/reopening; required |
+| `p_original_amount` | IN | Unrounded original accrual amount |
+| `p_eod_sod` | IN | Non-NULL processing phase; part of same-date replacement key |
+| `p_payment_date` | IN | Non-NULL value activates payment-date residual settlement |
+| `p_plan_int_amount` | IN | Planned interest used for limited MAIN/NPL_MAIN correction |
+| `p_int_amount` | IN | Existing accumulated interest included in the plan comparison |
+| `p_calc_amount` | OUT | Adjusted accrual for INS; zero for OPEN/CLOSE |
 
-**Dependencies:** `GLBL` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL.TO_NUMBER#, LOAN_INT_CALCULATION_DIFF_HISTORY; [get_gl_value](#get-gl-value), [do_int_calculation](#do-int-calculation). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing required inputs, invalid mode or negative amounts invoke R; configuration and DML errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -2629,7 +2834,7 @@ The purpose of this step is to process interest calculation differences associat
 
 The procedure supplies the original calculated amount, processing date, loan document number, account types, existing accrual account amount, payment date, scheduled interest amount, and EOD/SOD mode.
 
-The calculated amount is passed through an `IN OUT` parameter, allowing the supporting operation to adjust the value before it is accumulated.
+The adjusted accrual is returned through the `OUT` parameter `P_CALC_AMOUNT`. The original amount is passed separately as an `IN` parameter; see [loan_int_diff_operation](#loan-int-diff-operation) for residual settlement and plan-correction rules.
 
 The accompanying code comment identifies this step as handling truncated amounts.
 
@@ -3050,8 +3255,29 @@ function get_interest_calc_dates_ex(p_date        in date,
 
 **Description**
 
-Returns the annual day-count denominator required for the requested interest calculation convention and date. It accounts for the selected basis and calendar context where applicable. The result supports interest-rate prorating rather than changing the underlying loan rate.
+Returns the annual denominator configured for a loan interest calculation convention, independently of the calculation interval.
 
+##### 1. Configuration resolution
+
+Select exactly one row from LOAN_INT_CALC_TYPES_PR where UPPER(INT_CALC_TYPE) equals UPPER(P_INT_CALC_TYPE). Unlike GET_INTEREST_CALC_INFO, this lookup does not additionally filter by RATE_TYPE or INT_RATE_PERIODICITY. Multiple rows with the same convention name therefore cause the lookup handler to invoke R.
+
+##### 2. Annual basis calculation
+
+When YEAR_DAY_COUNT equals ACT, calculate the last day of the input date's year as ADD_MONTHS(TRUNC(P_DATE,'YEAR'),12)-1, format its day-of-year (DDD), and convert to NUMBER. Under the usual Gregorian session calendar this gives 366 for a leap year and 365 otherwise.
+
+For any other YEAR_DAY_COUNT value, convert the configured text directly to NUMBER. The function returns NVL(result,0). Thus NULL configuration, or a NULL date in the ACT branch, can yield zero. No independent positive-denominator check is present.
+
+| Configuration | Reference year | Illustrative result |
+|---|---:|---:|
+| ACT | 2024 | 366 |
+| ACT | 2026 | 365 |
+| 360 | 2026 | 360 |
+
+##### 3. Errors and usage
+
+Any failure during the SELECT INTO invokes R with the convention name and table. A nonnumeric fixed denominator can raise a conversion exception outside that handler. The function returns the denominator only; callers calculate accrual amounts and must ensure the denominator is suitable for division. No direct DML or transaction control.
+
+**Source reference:** supplied Body lines 2523–2549; Specification lines 196–197.
 
 **Signature**
 
@@ -3064,14 +3290,14 @@ function get_basis_year_days_cnt(p_int_calc_type in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_date` | IN | Effective/processing date |
+| `p_int_calc_type` | IN | Convention name matched case-insensitively |
+| `p_date` | IN | Reference date for actual-year denominator; unused for fixed numeric bases |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER annual day-count denominator; NULL result becomes zero.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_INT_CALC_TYPES_PR; [get_interest_calc_info](#get-interest-calc-info). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Configuration lookup failures invoke R; numeric conversion errors can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -3102,9 +3328,9 @@ If the proposed rate is NULL or zero and the existing debit interest rate is non
 
 Otherwise the UPDATE assigns the proposed rate directly to CS_ACCOUNT.DEBIT_INTEREST_RATIO using the selected BRANCH_ID, ACCOUNT_NO and ACCOUNT_SUB. It does not update KRD_TESIS, create a journal or register loan history in this routine. No affected-row validation follows the UPDATE.
 
-##### 4. Source discrepancy with GET_DELAY_INT_RATE
+##### 4. Documented SON behavior
 
-The supplied GET_DELAY_INT_RATE implementation only maps ADI to GEC_F_ORAN; SON has no matching DECODE branch. On successful lookup SON returns NULL, while an exception returns zero. With that implementation, an existing nonzero rate triggers the zero-rate validation and an existing zero or NULL rate is excluded by the comparison. A successful nonzero final-rate update cannot be demonstrated from these two supplied implementations alone, assuming R raises on the validation failure. This requires source-owner confirmation; no alternative SON calculation is invented.
+The supplied GET_DELAY_INT_RATE implementation only maps ADI to GEC_F_ORAN; SON has no matching DECODE branch. On successful lookup SON returns NULL, while an exception returns zero. With that implementation, an existing nonzero rate triggers the zero-rate validation and an existing zero or NULL rate is excluded by the comparison. A successful nonzero final-rate update cannot be demonstrated from these two supplied implementations alone, assuming R raises on the validation failure. This existing behavior was reviewed and confirmed as known by the project reviewer; it is not tracked here as an unresolved defect. No alternative SON calculation is inferred.
 
 ##### 5. Error handling and transaction control
 
@@ -3154,9 +3380,9 @@ The rate expression is DECODE(P_DELAY_TYPE, 'ADI', GEC_F_ORAN) multiplied by a d
 
 For example, if GEC_F_ORAN = 0.05 and the suffix is 360, the function returns 18. The numerical units of GEC_F_ORAN are not independently established here. A convention string such as 30/360 AZ does not have an exact 360 suffix and therefore takes the 365 branch.
 
-##### 3. Important cross-method discrepancy
+##### 3. SON selector behavior in the updater
 
-DO_LOAN_DELAY_INT_RATE_UPD calls this function with SON, but the supplied DECODE has no SON branch. This is a source-observed discrepancy, not an assumption that a final overdue rate can be inferred. A successful SON lookup therefore produces NULL; a lookup exception produces zero. The updater treats NULL as zero for comparison and validation.
+DO_LOAN_DELAY_INT_RATE_UPD calls this function with SON, but the supplied DECODE has no SON branch. This existing behavior was reviewed and confirmed as known by the project reviewer; the supplied implementation is documented as written. A successful SON lookup therefore produces NULL; a lookup exception produces zero. The updater treats NULL as zero for comparison and validation.
 
 ##### 4. Error handling and effects
 
@@ -4049,8 +4275,41 @@ function get_trn_caller_id(p_oper_type in varchar2) return number;
 
 **Description**
 
-Executes the supplied SQL query and converts its result into structured voucher column data. The function supports `SINGLE_ROW` and `MULTI_ROW` result modes and, where grouping is required, expects a non-null `GROUP_CODE` column. The returned `G_COL_VALUE_TAB_MAP` preserves voucher column names and values for downstream journal processing.
+Converts a caller-supplied SQL result set into the package's structured voucher representation. Each returned row becomes a group containing column names, textual values and type indicators. The method does not construct journal entries itself.
 
+##### 1. Query preparation and validation
+
+A NULL query invokes R (the source message says "p_query can be null!" even though NULL is rejected). The supported result-type codes are SINGLE_ROW and MULTI_ROW; comparison is not normalized. The NOT IN check does not explicitly reject NULL.
+
+The method opens a DBMS_SQL cursor, parses P_QUERY with native syntax and describes the returned columns. The query text is passed directly to DBMS_SQL.PARSE; there is no local statement-type restriction, bind-parameter interface or independent authorization check. Callers must supply trusted, authorized query text.
+
+##### 2. Column definition and conversion
+
+For each described column, preserve its column name and define the corresponding DBMS_SQL output variable:
+
+| DBMS_SQL column type | Fetch variable | Returned COLUMN_TYPE |
+|---|---|---|
+| 2 | NUMBER | NUMBER |
+| 12 | DATE | DATE |
+| All other codes | VARCHAR2, length 4000 | VARCHAR2 |
+
+After execution, each row is fetched and the temporary scalar variables are reset before every column read. Numeric values are implicitly converted to text; non-NULL dates are formatted as DD-MON-YYYY and surrounded by single quotes. Date time-of-day is discarded. The date language and numeric text conversion depend on the session's NLS settings. NULL values remain NULL. The final record fields in the package specification are VARCHAR2(100), VARCHAR2(1000) and VARCHAR2(20) for name, value and type; values exceeding these record limits can fail on assignment even though the fetch buffer is larger.
+
+##### 3. Group assignment
+
+SINGLE_ROW initializes each row's group code to DEFAULT; MULTI_ROW (or another value that bypasses validation) initializes it to NULL. A column whose name uppercases to GROUP_CODE overrides the initial group code, including in SINGLE_ROW mode. It is also retained in the returned column collection. A NULL final group code invokes R. Duplicate group codes are not merged or rejected: each fetched row creates one G_COL_VALUE_TAB_MAP element in fetch order.
+
+##### 4. Result cardinality and example
+
+A result with zero rows is rejected for either mode; SINGLE_ROW also rejects more than one row after all rows have been fetched. MULTI_ROW allows multiple rows, provided each has a non-NULL group code.
+
+For example, a trusted SELECT returning the columns AMOUNT = 125.5 and DOC_NO = 'EXAMPLE' in SINGLE_ROW mode yields one DEFAULT group with two typed textual column values. A multi-row result with GROUP_CODE values MAIN and INT yields two separate group records. This is an illustrative structure, not a database execution result.
+
+##### 5. Cursor lifecycle and exceptions
+
+On normal completion the cursor is closed before result cardinality validation. WHEN OTHERS checks whether the cursor is open and closes it if necessary, invokes R with SQLERRM and then raises. No explicit COMMIT or ROLLBACK appears. Since the routine executes caller-provided SQL, the absence of direct DML in the wrapper is not a guarantee that arbitrary supplied statements have no side effects.
+
+**Source reference:** supplied Body lines 2316–2434; Specification lines 184–186 and record definitions 29–40.
 
 **Signature**
 
@@ -4064,14 +4323,14 @@ function get_voucher_data_from_query(p_query       in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_query` | IN | Supplied `p_query` input (varchar2) |
-| `p_result_type` | IN | Supplied `p_result_type` input (varchar2) |
+| `p_query` | IN | Trusted SQL text passed directly to DBMS_SQL.PARSE |
+| `p_result_type` | IN | SINGLE_ROW (exactly one row) or MULTI_ROW (one or more grouped rows) |
 
-**Returns:** `g_col_value_tab_map` result; interpretation follows the documented purpose and source processing.
+**Returns:** G_COL_VALUE_TAB_MAP: one element per fetched row, with GROUP_CODE and a collection of column names, text values and type indicators.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** DBMS_SQL, package types G_COL_VALUE_TAB / G_COL_VALUE_TAB_MAP. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** NULL query, invalid non-NULL result type, missing group code, empty result or multiple SINGLE_ROW records invoke R; SQL and conversion failures are caught by the cursor-cleanup handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
@@ -4084,8 +4343,19 @@ function get_voucher_data_from_query(p_query       in varchar2,
 
 **Description**
 
-Returns the configured value for a named global loan parameter. The function looks up the requested parameter in `LOAN_GLOBAL_PARAMETERS_PR` and retrieves the matching stored setting. A missing or ambiguous parameter configuration is reported instead of returning an unrelated value.
+Retrieves a named global loan configuration value. It is a general configuration accessor, not a GL account-matrix lookup despite the short GL name.
 
+##### 1. Lookup contract
+
+Select VALUE from LOAN_GLOBAL_PARAMETERS_PR where NAME = P_PARAMETER_NAME. Exactly one row must match. There is no UPPER, TRIM, default value or data-type conversion. The stored text is returned unchanged, including NULL.
+
+For example, LOAN_INT_DIFF_OPERATION obtains MAX_INT_DIFF_CORR_AMOUNT through this accessor and separately converts it using GLBL.TO_NUMBER#. GET_GL_ACC_FROM_MATRIX obtains MATRIX_WITH_MAIN_PRODUCT_ID to decide whether to match the parent or direct product identifier. Numeric and flag interpretation belong to the callers.
+
+##### 2. Errors and transaction effects
+
+NO_DATA_FOUND, TOO_MANY_ROWS and other lookup errors have separate R messages containing the parameter name. The handlers provide no explicit fallback return. No direct DML, COMMIT or ROLLBACK is performed.
+
+**Source reference:** supplied Body lines 2551–2571; Specification line 199.
 
 **Signature**
 
@@ -4097,13 +4367,13 @@ function get_gl_value(p_parameter_name in varchar2) return varchar2;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_parameter_name` | IN | Supplied `p_parameter_name` input (varchar2) |
+| `p_parameter_name` | IN | Exact global parameter name in LOAN_GLOBAL_PARAMETERS_PR.NAME |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** Stored VARCHAR2 configuration value, possibly NULL.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_GLOBAL_PARAMETERS_PR; [loan_int_diff_operation](#loan-int-diff-operation), [get_gl_acc_from_matrix](#get-gl-acc-from-matrix). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing, duplicate or otherwise failed parameter lookup invokes R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
