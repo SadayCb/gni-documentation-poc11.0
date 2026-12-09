@@ -927,9 +927,45 @@ function get_acc_type_by_status(p_acc_type         varchar2,
 
 **Description**
 
-Updates the interest installment amount for a loan and payment date in either the standard or tranche-specific schedule. It first resolves `P_ACC_TYPE` from `LOAN_ACC_TYPES_PR`, requiring payment-plan eligibility and the interest account group `INT`. It then finds the corresponding principal schedule using the loan document, date and mapped principal account type; the tranche query also matches the supplied tranche number.
+Synchronizes a scheduled interest installment with the supplied accrual amount, accounting for payments already made and unpaid amounts on earlier open installments. It supports both ordinary and tranche schedules; it does not itself post a general-ledger journal.
 
-If that principal row has schedule-update type `3` and no remaining payment amount, the routine returns without changing interest. Otherwise `P_WITH_TRANCHE_INFO_YN` selects `LOAN_PAYMENT_PLAN` (`N`) or `LOAN_TRANCHE_PAYMENT_PLAN` (`Y`). Before modification, the appropriate plan-log routine is called. The updated installment amount takes the supplied interest, already paid amount and unpaid amounts of earlier open installments into account, while grace-payment entries retain their existing scheduled amount. Invalid selectors or the absence of an updated plan row produce application errors.
+##### 1. Account eligibility and principal mapping
+
+The procedure first reads `LOAN_ACC_TYPES_PR` for the supplied account type. The row must have `HAS_PAYMENT_PLAN_YN = 'Y'` and belong to one of `INT, INT_TRS, OVD_INT, PEN`. However, the subsequent execution branch permits only account group `INT`; other groups are rejected even if they passed the initial lookup.
+
+For the interest group, the corresponding principal account type is obtained through an explicit mapping: `INT → MAIN`, `NPL_INT → NPL_MAIN`. Other input values map to NULL. The routine looks for the matching principal installment on the requested date, using a UNION ALL of standard and tranche schedules; the tranche query additionally matches the tranche number. Exactly one row must be returned. No matching row or multiple matching rows invoke the principal-lookup error handler.
+
+##### 2. Early exit for fully paid principal
+
+The principal outstanding amount is calculated as NVL(PAYMENT_AMOUNT, 0) minus NVL(PAID_AMOUNT, 0). If its schedule update type is 3 and the outstanding amount is exactly zero, the procedure returns immediately. This occurs before the schedule selector is validated or logging begins.
+
+##### 3. Schedule selection and logging
+
+| Selector | Target | Log operation |
+|---|---|---|
+| N | LOAN_PAYMENT_PLAN | LOAN_API.TABLE_LOG_OPERATION, with literal table name LOAN_PAYMENT_LOAN |
+| Y | LOAN_TRANCHE_PAYMENT_PLAN | LOAN_TRANCHE_API.TABLE_LOG_OPERATION, with table name LOAN_TRANCHE_PAYMENT_PLAN |
+| Other / NULL | None | Application error |
+
+Both log calls use the transaction identifier and LOGGING operation. The standard-plan literal LOAN_PAYMENT_LOAN is preserved here exactly as supplied; its mapping to the actual schedule requires review of the logging routine.
+
+##### 4. Installment calculation
+
+For a non-grace installment, the updated scheduled amount equals:
+
+`New payment amount = supplied amount + already paid amount - sum of outstanding earlier open installments`
+
+The earlier installments must belong to the same loan and account type, precede the target date and have IS_CLOSED = 'N'. In the tranche branch, they must also belong to the same tranche. The sum uses PAYMENT_AMOUNT minus NVL(PAID_AMOUNT, 0), with a zero fallback when the aggregate is NULL.
+
+For example, if the supplied amount is 150, the current installment has 20 already paid and earlier open installments have 40 outstanding, the new scheduled amount is 130; the remaining amount on that installment is 110. This is an illustrative calculation, not a production test.
+
+For a grace-payment interest row (IS_GRACE_PAYMENT = 'Y'), the existing PAYMENT_AMOUNT is retained. Both paths set IS_CLOSED = 'N'. The procedure updates existing rows only; it does not insert missing installments or clamp negative calculated values.
+
+##### 5. Validation and transaction effects
+
+A zero-row update invokes R with a missing-plan message. The account configuration lookup and principal lookup also invoke R on failure. No explicit COMMIT or ROLLBACK is present in this method; transaction effects of called logging routines and the R helper require separate verification. The caller must manage the transaction according to the surrounding operation.
+
+**Source reference:** supplied LOAN_API Body, lines 35–177; Specification, lines 74–80.
 
 **Signature**
 
@@ -952,8 +988,8 @@ procedure post_int_amount_to_plan(p_doc_no               in varchar2,
 | `p_tx_fid` | IN | Transaction identifier |
 | `p_acc_type` | IN | Loan account type |
 | `p_amount` | IN | Amount supplied for processing |
-| `p_plan_date` | IN | Supplied `p_plan_date` input (date) |
-| `p_with_tranche_info_yn` | IN | Supplied `p_with_tranche_info_yn` input (varchar2) |
+| `p_plan_date` | IN | Target installment date |
+| `p_with_tranche_info_yn` | IN | Y selects tranche schedule; N selects standard schedule |
 
 **Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
 
@@ -2646,11 +2682,42 @@ Procedure do_commission_recognition(p_doc_no varchar2 default null,
 
 **Description**
 
-Calculates the monetary base for penalty calculation for a specified loan, combining the supplied overdue balance with selected unpaid overdue interest and applying optional guarantee deductions.
+Determines the nonnegative monetary base for penalty accrual. This seven-parameter overload does not calculate the penalty rate or daily penalty amount; it adjusts the supplied overdue balance for selected overdue interest, guarantee coverage and the minimum overdue-principal threshold.
 
-When `P_IS_PEN_CALC_ON_INT = 'Y'`, the function sums outstanding interest amounts from open `LOAN_PAYMENT_PLAN` rows in the `OVD_INT` account group. These rows must correspond to principal grace-payment entries of the same loan and payment date; the corresponding principal entry is identified through `LOAN_ACC_TYPES_PR`. A negative supplied overdue balance or calculated interest component is rejected.
+##### 1. Optional overdue-interest component
 
-If `P_IS_EXCLUDE_COLL_AMOUNT = 'Y'`, it sums nonzero committed guarantees linked to the loan through the guarantee tables, restricted to fund type `1` and guarantee subtype `C3`. It then compares the combined overdue amount against the applicable minimum threshold plus eligible guarantee coverage. Under the specified interest-on-penalty or maturity condition, an amount at or below that combined limit produces a zero base; otherwise eligible guarantees are deducted. The final result cannot be negative.
+When P_IS_PEN_CALC_ON_INT = 'Y', the function sums NVL(PAYMENT_AMOUNT, 0) minus NVL(PAID_AMOUNT, 0) from interest schedule rows in LOAN_PAYMENT_PLAN. The interest row must be open, non-grace and belong to account group OVD_INT. It must join a principal grace-payment row of the same loan and plan date whose account type belongs to group MAIN. Account groups are resolved from LOAN_ACC_TYPES_PR. The code does not require the principal row to be open and does not apply a date cutoff in this query.
+
+When the flag is not Y, the additional interest component remains zero. A negative calculated overdue-interest total or a negative supplied overdue balance invokes R before the guarantee calculation.
+
+##### 2. Optional guarantee deduction
+
+When P_IS_EXCLUDE_COLL_AMOUNT = 'Y', the function sums COMMITTED_AMOUNT across KRD_GUARANTEE_MAIN, KRD_GUARANTEE_RELATIONS and KRD_GUARANTEE_C1, joined by GUARANTEE_ID. It restricts the selection to FUND_TYPE = 1, GUARANTEE_SUB_TYPE = 'C3', nonzero committed amounts and the requested loan document. The aggregate defaults to zero. Otherwise the guarantee component remains zero.
+
+##### 3. Threshold and maturity decision
+
+Let B be NVL(P_OVD_BALANCE, 0), I the selected overdue interest, C the guarantee total and M NVL(P_OVERDUE_MIN_AMOUNT_MAIN, 0).
+
+The combined overdue amount is B + I. If either interest-on-penalty is enabled or P_DATE is on or after P_LOAN_END_DATE, and the combined amount is at or below C + M, the base is zero. Otherwise the base is B + I - C. The final return is GREATEST(NVL(base, 0), 0).
+
+The minimum threshold is a conditional gate, not a deduction from every positive result. Before maturity, with the interest flag disabled, the threshold gate does not apply. The final nonnegative clamp still applies.
+
+##### 4. Illustrative scenarios
+
+| Overdue B | Interest I | Guarantee C | Threshold M | Threshold gate active? | Returned base |
+|---:|---:|---:|---:|---|---:|
+| 500 | 50 | 100 | 20 | Yes | 450 |
+| 100 | 10 | 100 | 20 | Yes | 0 |
+| 110 | 0 | 100 | 20 | No | 10 |
+| 50 | 0 | 100 | 20 | No | 0 |
+
+These examples illustrate the formula, not database test results.
+
+##### 5. Data and transaction behavior
+
+The function reads payment-plan, account-type and guarantee records. It contains no direct DML, COMMIT or ROLLBACK. Negative input or aggregate values trigger the application error helper R; no local exception handler is present. The exact Oracle error number depends on R.
+
+**Source reference:** supplied LOAN_API Body, lines 332–394; Specification, lines 87–94.
 
 **Signature**
 
@@ -2672,9 +2739,9 @@ function get_amount_for_pen_calc(p_date                    in date,
 | `p_date` | IN | Effective/processing date |
 | `p_doc_no` | IN | Loan document identifier |
 | `p_ovd_balance` | IN | Overdue balance included in the penalty base |
-| `p_is_pen_calc_on_int` | IN | Supplied `p_is_pen_calc_on_int` input (varchar2) |
-| `p_is_exclude_coll_amount` | IN | Supplied `p_is_exclude_coll_amount` input (varchar2) |
-| `p_overdue_min_amount_main` | IN | Supplied `p_overdue_min_amount_main` input (number) |
+| `p_is_pen_calc_on_int` | IN | Y includes qualifying overdue interest and activates the threshold gate |
+| `p_is_exclude_coll_amount` | IN | Y deducts qualifying committed guarantees |
+| `p_overdue_min_amount_main` | IN | Minimum overdue-principal threshold used in the conditional zero-base test |
 | `p_loan_end_date` | IN | Contractual loan end date |
 
 **Returns:** `number` result; interpretation follows the documented purpose and source processing.
@@ -3205,8 +3272,47 @@ Function get_ovd_date_old(p_doc_no   varchar2,
 
 **Description**
 
-Reconciles recorded credit-line limits with the amount available under each eligible contract. It selects active, non-deleted line/card loan records in the branch range and optional document scope, then compares the recorded limit-account balance with the offered limit adjusted for increases, decreases and outstanding principal. Principal is derived from tranche history for non-revolving lines or account balances for other lines. An active loan category `667` or passed maturity date makes the calculated available limit zero. For a difference, the procedure determines debit and credit directions, posts journal entries and records limit-evaluation history.
+Reconciles the credit-limit account balance with the available limit calculated for each qualifying credit-line or card-line contract. It posts the difference to accounting and records the operation in loan history.
 
+##### 1. Contract selection
+
+The cursor selects contracts from KRD_TEKLIF_DETAY joined to CS_ACCOUNT by customer account number and limit-account subnumber. Eligible contracts have KREDIT_KHAT in (KX, KK), LOAN_STATUS = 'NORM', KDATE IS NULL, a matching optional document number and a branch within the supplied bounds. NULL bounds fall back to 0 and 99999999 in the cursor; the declared upper-bound default is 999999999. The card expiry date is retrieved from CARDS_ALL but its filter is commented out, so expiry does not restrict this cursor.
+
+##### 2. Available-limit calculation
+
+The amount of used principal depends on KHAT_TIP:
+
+- For KHAT_TIP = 2 (non-revolving according to the source comment), sum MAIN_AMOUNT from LOAN_OPERATION_HISTORY for TRANCHE and MIGRATION_MAIN operations whose TRN_TYPE is not D.
+- Otherwise, sum the absolute net debit/credit balances of CS_ACCOUNT rows linked to the same loan document and having account type MAIN or OVD_MAIN.
+
+The new available limit is zero when the loan has an active category 667 (CATEGORY_END_DATE IS NULL) or its end date is on or before GLBL.GETSYSDATE. Otherwise it is:
+
+`ROUND(GREATEST(NVL(offer amount,0) + NVL(increases,0) - NVL(decreases,0) - NVL(used principal,0), 0), 2)`
+
+The existing limit is the signed net credit-minus-debit balance, including daily movements. The difference is existing limit minus newly calculated limit. Only nonzero differences enter the posting loop.
+
+Example: offer 10,000, increase 500, decrease 200, used principal 3,000 gives an available limit of 7,300. If the existing limit is 7,000, the difference is -300 and the limit account must increase by 300.
+
+##### 3. Accounting directions
+
+The counter-account is obtained from GLBL_HESAP.GET_ACCOUNT_PR('COUNTER_FOR_PASSIVE_ACC'); its subnumber is currency ID + 9000. Both sides use the loan branch and the absolute difference. The customer limit account uses the customer number and limit-account subnumber.
+
+| Difference | Debit | Credit |
+|---|---|---|
+| Negative | Counter-account | Customer limit account |
+| Positive | Customer limit account | Counter-account |
+
+The transaction caller is resolved through GET_TRN_CALLER_ID('LIMIT_EVALUATION'), and the description through LOAN_REPORT_API.GET_LOAN_MESSAGE('LOAN_API_LIM_EVAL').
+
+##### 4. Posting and history
+
+For each selected contract, the procedure clears additional-data state and resets the entry list, constructs the balanced entry pair, obtains a transaction identifier through TRN_BROKER.GET_ID, and invokes DO_JOURNAL_ENTRY with POST and EOD flag Y. If the caller transaction ID is supplied, it is recorded under CALLER_TX_FID. The routine finalizes the additional information with document and offer identifiers and creates history with operation type LIMIT_EVALUATION, transaction type I and the logical business date.
+
+##### 5. Transaction boundaries and errors
+
+The method explicitly commits after each processed contract only when both P_CALLER_TX_FID and P_DOC_NO are NULL. Single-contract or caller-linked processing has no explicit commit in this method. The inner exception handler passes the document number and SQLERRM to R; it contains no explicit rollback. Whether execution continues after R depends on that helper's behavior, which is not established here.
+
+**Source reference:** supplied LOAN_API Body, lines 179–330; Specification, lines 82–85.
 
 **Signature**
 
