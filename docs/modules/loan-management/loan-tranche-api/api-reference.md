@@ -214,7 +214,43 @@ procedure create_tranche(p_doc_no         in varchar2,
 
 **Description**
 
-Selects active loan records and unmerged tranche rows (`MAIN_TRANCHE_NO IS NULL`) whose `MERGE_DATE` is on or before the requested date and whose combined principal, transit, interest, overdue, accrued and penalty balances are positive. For each selected row it allocates a transaction identifier, retrieves the base repayment schedule in `KRD_ODEME_PLAN`, and looks for the existing main tranche (`TRANCHE_NO = MAIN_TRANCHE_NO`); multiple matches are rejected. It then processes the merge against the tranche's principal and plan information, recording the required changes. It is eligibility-driven rather than a blanket merge of all tranches for a loan.
+Moves eligible unmerged tranche balances into an existing main tranche and, when the destination has payment-plan support, consolidates historical installments and regenerates the future schedule. The merge is internal to tranche balances; the active wrapper does not create a loan-level journal.
+
+##### 1. Candidate selection
+
+Join LOAN_TRANCHE_INFO to KRD_TEKLIF_DETAY by document. Require active contract, MERGE_DATE <= P_DATE, MAIN_TRANCHE_NO IS NULL and a strictly positive sum of MAIN, MAIN_TRS, INT, INT_TRS, OVD_MAIN, OVD_INT, OVD_CALC_INT, TRS_CALC_INT and PEN_MAIN amounts. The sum uses no NVL; NULL components can exclude a row. INT_VIRT is not included in this eligibility sum. Optional P_DOC_NO uses equality to NVL.
+
+##### 2. Resolve destination and take snapshots
+
+Allocate a FID, load the loan through GET_LOAN_INFO and retrieve one KRD_ODEME_PLAN row. Find the destination LOAN_TRANCHE_INFO row for which TRANCHE_NO = MAIN_TRANCHE_NO. Multiple matches and other lookup failures invoke R; NO_DATA_FOUND is swallowed. The destination record is not explicitly cleared before this lookup on each iteration.
+
+Before testing whether the destination tranche number is non-NULL, log both destination and source in LOAN_TRANCHE_PAYMENT_PLAN and LOAN_TRANCHE_INFO with the same transaction FID. TABLE_LOG_OPERATION requires a non-NULL tranche number. Thus absence of a destination is not an explicitly supported no-op path, despite the swallowed lookup exception.
+
+##### 3. Transfer balances
+
+When the destination number is non-NULL, call CREATE_TRANCHE_HISTORY twice in I mode: CLOSE for source, with the negation of its ten balance buckets, and MERGE for destination, with the original signed values. Both calls set P_NULL_CALC_ACCESS = Y, which moves an existing calculation-access date to the previous logical day. The shared history method applies the signed changes and closes interest residuals for affected principal bases.
+
+Example: source MAIN 300 and INT 15, destination MAIN 700 and INT 20, other buckets zero, produce source MAIN/INT zero and destination MAIN 1000, INT 35. The total across the two tranches is preserved by this arithmetic. The procedure does not explicitly delete the source tranche information row or set its MAIN_TRANCHE_NO.
+
+##### 4. Generate the combined plan
+
+Only if destination WITH_PAYMENT_PLAN = Y, resolve the status-mapped MAIN account type. Read the paid amount from the MAIN row on the latest plan date of the destination (latest date is over all its plan types). Read the same latest date as schedule end. Determine rate as NVL(destination INT_RATIO, contract FAIZ_ORAN); set to zero for source's projected PLAN_INT_POSTING_TYPE = ON_DUE_DAY. Calculate the next payment date from P_DATE using NEXT_PYMT_DATE and destination payment day/maturity.
+
+Call LOAN_API.CREATE_SCHEDULE with the original schedule number and periods from KRD_ODEME_PLAN, P_DATE as start, next date for principal and interest, latest schedule date as end, combined regular principal, combined regular interest as remaining interest, destination convention and stop intervals from LOAN_API. This is a regular-principal/interest regeneration, not a sum of all overdue and transit balances.
+
+##### 5. Consolidate and replace schedule rows
+
+For each source row with PLAN_DATE < P_DATE, update a matching destination row of the same document/date/account type by adding scheduled, paid and remaining amounts, and set IS_CLOSED to LEAST(existing, source). Insert a copied row with destination tranche number if no match exists. The existing-row UPDATE does not overwrite the date markers.
+
+Delete all source-plan rows and all destination-plan rows on/after P_DATE. Insert the generated ODEME_PLAN_TMP principal and interest rows, mapped to the current loan status. The principal SELECT is unfiltered; the interest SELECT retains rows when the effective rate is nonzero (NULL treated as -1) or principal plus interest is positive. Neither SELECT restricts the temporary rows by document. Generated rows use zero paid amount, open status and remaining principal; omitted fields depend on the schema.
+
+Restore the previously read principal paid amount onto the MAIN row(s) at the destination's latest overall plan date, adding it to PAYMENT_AMOUNT. There is no separate affected-row check. Temporary workspace isolation matters.
+
+##### 6. Control and transaction boundary
+
+Call LOAN_API.DO_PLAN_CONTROL for the source document after the merge logic. The explicit MERGE_TRANCHE loan-level history call is commented out; tranche history remains active. There is no explicit journal request, COMMIT, ROLLBACK or outer exception handler. The schedule engine's autonomous logging has its own transaction boundary. No claim is made that a successful static review proves runtime balance or reversal consistency.
+
+**Source reference:** current Body lines 3125–3420; Specification lines 92–93.
 
 **Signature**
 
@@ -227,14 +263,12 @@ procedure do_merge_tranche(p_doc_no varchar2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_doc_no` | IN | Optional contract document filter |
+| `p_date` | IN | Merge eligibility cutoff, history date and historical/future schedule boundary |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_INFO, KRD_TEKLIF_DETAY, KRD_ODEME_PLAN, LOAN_TRANCHE_PAYMENT_PLAN, ODEME_PLAN_TMP, TRN_BROKER, LOAN_API; [get_loan_info](#get-loan-info), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history), [calculate_date](#calculate-date). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 3124–3421.*
+**Errors:** Missing schedule header, ambiguous destination or invalid snapshot identity invokes R; other query, DML and delegated errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-tranche-lifecycle)
 
@@ -579,7 +613,88 @@ Calculates interest and derives penalty calculation inputs.
 
 **Description**
 
-Calculates interest and penalty at tranche level. Filters eligible loans by date, EOD/SOD, branch, document and tranche; evaluates balances, payment dates, calculation flags, product rates, overdue statuses, stop intervals and penalties. Posts generated amounts and stores calculation/history results.
+Calculates ordinary, transit, overdue and penalty interest for tranche-enabled loans using daily calculation windows, tranche principal buckets, day-count configuration and residual handling. It accumulates monetary results per loan for posting, with additional penalty correction across tranches.
+
+##### 1. Processing context and eligible contracts
+
+Use P_DATE as logical calculation date L_SYSDATE. Resolve next working day, previous working day, global INT_CALC_AT and caller INT_CALCULATION. The final control date is LEAST(next working day,LAST_DAY(P_DATE)+1). Uppercase P_EOD_SOD for the date helper; retain original input for other calls. The payment-date-list staging block and the online-credit-block exclusion are commented out.
+
+Select active contracts with WITH_TRANCHE_INFO_YN = Y, KREDIT_KHAT not TO, product not 50001, nonzero sum of NVL(contract interest rate,0) and NVL(penalty rate,0), at least one calculation flag Y, and last calculation access earlier than P_DATE (NULL defaults to P_DATE-1). Exclude EOD_PROGRAMS_EXCEPTION records matching branch/customer/main account with NVL(OPER_TABLE,'LI') = LI. Apply optional document and branch bounds (NULL defaults 0 and 999999, unlike the declared upper default 999999999). Product config is outer-joined.
+
+For each loan delete earlier batch errors, require both calculation flags non-NULL, product present, non-working-day setting 1 or 2, and maximum penalty amount not exactly zero. Initialize metadata workspace, journal collection, FID and loan accumulators. The explicit checks are not a comprehensive validation of configuration.
+
+##### 2. Select tranches and initial rates
+
+Read tranche info for the document, optionally matching P_TRANCHE_NO; require GRACE_END_DATE <= next working day minus one. Select rows with nonzero sum of regular principal, transit principal, overdue principal and interest, and nonzero sum of effective interest/penalty rates. The interest balance in this sum is not NVL-normalized. Iterate by tranche number.
+
+Interest rate = NVL(tranche INT_RATIO,contract rate) × interest-flag factor × INT_CALC_METHOD BY_RATIO factor. Penalty rate independently uses NVL(tranche PEN_INT_RATIO,contract penalty rate) × penalty-flag factor × PEN_CALC_METHOD BY_RATIO factor. A rate whose flag/method is not enabled becomes zero, subject to Oracle NULL arithmetic. The selected penalty principal is zero when at/after maturity and loan-wide SUM(OVD_MAIN_AMOUNT) <= product overdue minimum; otherwise use the tranche's NVL(overdue principal,0).
+
+If days since tranche LAST_CALC_ACCESS_DATE exceed configured MAX_NON_CALC_DAYS_COUNT and principal buckets are nonzero, invoke R. Generate dates with LOAN_API.GET_INTEREST_CALC_DATES, using tranche access date, normalized phase and global INT_CALC_AT. This delegate uses its own business-date context. Initialize previous and last calculation dates from tranche values (NULL defaults to P_DATE-1).
+
+For IS_PEN_CALC_ON_INT = Y before loan maturity, add overdue principal into the working MAIN balance and zero the working overdue principal; this adjustment does not explicitly recompute the previously selected penalty-principal field.
+
+##### 3. Rate stops and daily convention
+
+Process calculation dates on/after the tranche grace end. Reset daily result variables and rates. Look up one INT/ALL stop interval containing LEAST(calculation date,loan maturity). When CALC_INT_IN_STOP = N set interest rate to zero; otherwise retain tranche rate, remember the stop flag and end date. A matching PEN/ALL interval sets penalty rate to zero. Missing intervals are accepted; duplicate or other lookup errors invoke R. The active code reads stop configuration, not an independent flow-rate table in this loop.
+
+Call LOAN_API.GET_INTEREST_CALC_INFO separately for INT and PEN, using the contract's interest convention, respective rate periodicity, previous calculation date and current date; P_PYMT_DAY = 0. Receive day count and year-day count for each. Other date-fraction calls below use the tranche convention, which need not be identical.
+
+##### 4. Initial grace-period interest and plan effects
+
+On the exact tranche grace-end date, calculate additional grace interest as ROUND(working MAIN × rate/100 / interest-year-days × GLBL_FAIZ.DAYS_BETWEEN2(grace end,tranche transaction date,tranche convention),2). This is calculated before the subsequent plan deduction.
+
+When WITH_PAYMENT_PLAN = Y, sum outstanding open MAIN and INT plan rows for the tranche. For MAIN, use original plan date when grace-in-transit is Y; otherwise use CALCULATE_DATE with the tranche overdue rule. Select MAIN when GREATEST(effective main plan date,TRUNC(P_DATE,'MM')) equals the calculation date. Select INT when its plan date equals calculation date + 1. Capture the latest qualifying interest date and subtract due MAIN amount from the working principal, without a nonnegative clamp.
+
+##### 5. Daily amounts
+
+Let d/Y denote the interest day count divided by year-day count, and dp/Yp the penalty fraction. Before residual processing:
+
+| Amount | Active formula / gate |
+|---|---|
+| INT | Working MAIN × interest rate/100 × d/Y |
+| TRS_CALC_INT | Transit principal × interest rate/100 × d/Y, if transit principal and rate positive and stop flag N |
+| OVD_CALC_INT | Working overdue principal × interest rate/100 × d/Y + special-day accrual, if overdue principal and rate positive and stop flag N |
+| PEN_MAIN | Selected penalty principal × penalty rate/100 × dp/Yp, if principal and rate positive and stop flag N |
+
+Special-day accrual is derived from open OVD_MAIN plan rows transferred on the applicable EOD date or prior working day for SOD. The code checks intervening nonworking-day gaps and sums unpaid installment × interest rate/100 × GLBL_FAIZ.DAY_COUNT_BASIS_NEW(plan date,phase-specific endpoint,tranche convention). The local special-day amount is not reset in every daily iteration when the gap branch is skipped, so its value can carry over; this is a source-review observation rather than a runtime finding.
+
+When maximum penalty calculation period is configured, calculate age as the greater of NVL(calculation date - GET_OVD_DATE(document,OVD_MAIN,date),0) and the corresponding OVD_INT age. Cap penalty days at LEAST(GREATEST(max days - age,0),original penalty days). The age query is document-wide, not tranche-specific. Preserve raw computed penalty as PEN_MAIN_AMOUNT_REAL.
+
+Illustration: MAIN 1000, transit 200, overdue 100, annual interest 12%, penalty 36%, one day on 360 basis, no grace adjustment, stops, special days or caps, give raw ordinary interest 0.3333..., transit interest 0.0666..., overdue interest 0.0333... and penalty 0.10. Final booked values depend on the residual routine and configured limits.
+
+##### 6. Residual treatment, due-day posting and virtual interest
+
+Call LOAN_API.LOAN_INT_DIFF_OPERATION in INS mode separately for INT/MAIN, TRS_CALC_INT/MAIN_TRS, OVD_CALC_INT/OVD_MAIN and PEN_MAIN/OVD_MAIN. Supply tranche number as P_DOC_NO, FID zero, calculation date, original amount and original P_EOD_SOD. The INT call additionally receives selected interest date, due plan amount and working interest balance; others pass NULL for these three fields. Returned calculation amounts replace the daily values.
+
+If GREATEST(adjusted penalty,NVL(minimum penalty,0)) = 0, reset raw penalty to zero. Increase working interest balance by adjusted ordinary interest and additional grace interest. For PLAN_INT_POSTING_TYPE = ON_DUE_DAY with non-NULL selected interest date, allocate/reuse FID and call LOAN_API.POST_INT_AMOUNT_TO_PLAN for the current status-mapped INT type, tranche and full working interest amount.
+
+For stop flag Y, move adjusted regular interest into INT_VIRT and set ordinary interest to zero. At the stop-end date the local flag is reset to N after that movement. Due-day posting and working interest accumulation precede this virtual-interest diversion in the active sequence.
+
+##### 7. Tranche history and date metadata
+
+If any ordinary/grace/transit/overdue/penalty/virtual/raw penalty result is positive, allocate/reuse one loan FID, update local last calculation date, log LOAN_TRANCHE_INFO once per tranche during the positive-result path and call CREATE_TRANCHE_HISTORY in I mode for the actual calculation date. Pass the ordinary amount plus grace amount, calculated overdue/transit interest, adjusted penalty, virtual interest and raw penalty. Register tranche LAST_INT_CALC_DATE through LOAN_API.ADD_COLUMN_UPDATE, and accumulate the amounts into separate loan sums including grace interest and raw penalty.
+
+If the positive gate fails and one of the tested monetary amounts is negative, invoke R. This is not a per-component sign validation when another amount is positive. Advance the previous calculation date on every date iteration, including a date skipped before grace end. After each tranche register LAST_CALC_ACCESS_DATE old/new values. The inner exception handler calls R with tranche number and SQLERRM.
+
+##### 8. Loan-wide penalty bounds and distribution
+
+If total raw penalty > 0, reset the posting penalty sum. Group LOAN_TRANCHE_OPERATION_HISTORY rows with positive PEN_MAIN_AMOUNT_REAL by actual TRN_DATE and shared FID. Take SUM(PEN_MAIN_AMOUNT), apply GREATEST(sum,NVL(product min,0)), then LEAST(result,product max) when max is non-NULL. When changed, invoke private PEN_MAIN_CORRECTION. Add corrected daily totals to the loan posting sum.
+
+The private helper calculates each row's coefficient as ROUND(raw penalty / SUM(raw penalty) OVER(),2), ordered by tranche number, restricted by date/FID and positive raw amount. Allocate LEAST(ROUND(coefficient × corrected daily total,2),remaining total) to each nonmaximal tranche number; the maximal tranche receives the remaining amount. Update the history penalty and corresponding LOAN_TRANCHE_INFO.PEN_MAIN_AMOUNT by the difference, keyed by tranche number. This is the source's rounded coefficient/residual allocation; duplicate maximal tranche rows are not explicitly excluded.
+
+Illustration: raw daily values 2 and 3, adjusted values 2 and 3, configured minimum 10 and maximum 20, produce daily target 10. Coefficients 0.40 and 0.60 give allocations 4 and 6, with the latter receiving the remainder. These figures are hypothetical, not database tests.
+
+##### 9. Loan-level journals and metadata
+
+Construct posting candidates for nonzero sums of INT (ordinary), INT (grace, distinct description), TRS_CALC_INT, OVD_CALC_INT, PEN_MAIN and INT_VIRT. Map from NORM to current status. Join loan accounts, GL_SEGMENT_DEFINE, valid LOAN_INT_CALC_PARAMETERS and contract; require parameter IS_VIRTUAL_CALC equal to contract CALC_INT_IN_STOP. Resolve counter account through LOAN_API.GET_GL_ACC_FROM_MATRIX (base OVD_MAIN for OVD_MAIN source, otherwise MAIN). A missing counter on a selected row invokes R; a missing join row is not independently asserted.
+
+Create a debit to the loan account and equal credit to the counter account (subaccount 9000 + currency), with configured segment values and LOAN_REPORT_API description. Register contract LAST_INT_CALC_DATE and LAST_CALC_ACCESS_DATE via ADD_COLUMN_UPDATE using the local last/previous dates at loan-loop completion; these are not a separate aggregate over every tranche date. Finalize additional information. If entries exist, call DO_JOURNAL_ENTRY in POST/EOD mode and CREATE_LOAN_HISTORY in I mode dated P_DATE with additional EOD_SOD.
+
+##### 10. Plan control, failure isolation and limits
+
+Invoke LOAN_API.DO_PLAN_CONTROL with P_DATE for exact original P_EOD_SOD = S, otherwise the earlier of next working date and next month start. Commit the loan iteration. On exception, rollback and log a batch error with FID, P_DATE, operation, P_MIN_ID and document. Early errors can occur before local FID reset. Finally invoke HAS_BATCH_ERROR for the request scope. Prior committed loans are not undone by subsequent rollback. Configuration, helper semantics and runtime accounting remain to be validated in Oracle; no source changes are made.
+
+**Source reference:** current Body lines 1778–2657; private PEN_MAIN_CORRECTION lines 253–310; Specification lines 107–112.
 
 **Signature**
 
@@ -596,18 +711,16 @@ procedure do_int_calculation(p_min_id     number default 0,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Lower branch/processing range boundary. |
-| `p_max_id` | IN | Upper branch/processing range boundary. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_eod_sod` | IN | End/start-of-day processing indicator. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_min_id` | IN | Inclusive lower branch bound, NULL becomes zero; used by batch-error utilities |
+| `p_max_id` | IN | Inclusive upper branch bound; explicitly NULL becomes 999999 |
+| `p_doc_no` | IN | Optional loan document selector |
+| `p_tranche_no` | IN | Optional tranche filter within selected contracts |
+| `p_eod_sod` | IN | Phase normalized for calculation dates, original value used in residual/history/control branches |
+| `p_date` | IN | Calculation reference date, loan history date and final control-date basis |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, EOD_PROGRAMS_EXCEPTION, LOAN_TRANCHE_INFO, LOAN_TRANCHE_PAYMENT_PLAN, LOAN_STOP_RATIO_INFO, LOAN_TRANCHE_OPERATION_HISTORY, LOAN_ACC_TYPES_PR, LOAN_INT_CALC_PARAMETERS, CS_ACCOUNT, GL_SEGMENT_DEFINE, GLBL_FAIZ, GLBL_TARIH, TRN_BROKER, LOAN_REPORT_API, GNI_UTILITY, LOAN_API; [get_ovd_date](#get-ovd-date), [calculate_date](#calculate-date), [create_tranche_history](#create-tranche-history), [table_log_operation](#table-log-operation). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 1777–2658.*
+**Errors:** Invalid loan configuration, excessive uncalculated days, ambiguous stop lookup, negative result under the negative branch or missing selected counter invokes R. Per-loan exception triggers rollback and batch error logging. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-interest-and-penalties)
 
@@ -618,7 +731,43 @@ procedure do_int_calculation(p_min_id     number default 0,
 
 **Description**
 
-Its loan cursor joins `KRD_TEKLIF_DETAY` and `KRD_TESIS`, selects active tranche-enabled loans with `INT_CALC_METHOD = 'BY_RANGE'`, excludes rows already processed for the effective date, applies document/branch filters, and requires nonzero MAIN/OVD_MAIN exposure in `CS_ACCOUNT` joined to `LOAN_ACC_TYPES_PR`. It then iterates tranche calculation records and produces the corresponding interest/accounting movements.
+Calculates interest by configured amount range for eligible tranche-enabled contracts, rather than applying a daily rate formula. It records the selected charge on the main tranche and requests loan-level accounting.
+
+##### 1. Loan selection and processing window
+
+Use P_DATE as the calculation date and obtain the next working date through GLBL_TARIH.SONRAKI_ISGUNU. Resolve the INT_CALCULATION caller at initialization. Join KRD_TEKLIF_DETAY and KRD_TESIS by document. Require KDATE IS NULL, WITH_TRANCHE_INFO_YN = Y, INT_CALC_METHOD = BY_RANGE, and NVL(LAST_INT_COM_CALC_DATE,P_DATE-1) < P_DATE. Apply the optional document and inclusive branch bounds (NULL defaults 0 and 999999). At least one linked CS_ACCOUNT in configured MAIN or OVD_MAIN group must have a nonzero signed net balance including daily movements. There is no explicit EOD exemption predicate in this cursor.
+
+##### 2. Determine eligible tranche and exposure
+
+Reset the metadata workspace, FID, charge and journal collection for each loan. Select tranche rows whose own last interest-commission calculation date is earlier than P_DATE (NULL defaults to P_DATE-1). Derive their overdue and invoice dates using CALCULATE_DATE with OVERDUE_TYPE and INT_CREATION_TYPE respectively. Both calls receive the tranche grace end, payment day and loan maturity.
+
+Calculate loan-level exposure as a window sum over document:
+
+`Exposure = sum(NVL(MAIN_AMOUNT,0) + NVL(OVD_MAIN_AMOUNT,0) - future-grace deduction)`
+
+The deduction is the tranche's original TRANCHE_AMOUNT when GRACE_END_DATE > P_DATE, otherwise zero. The window is evaluated before filtering to the main tranche. Select only TRANCHE_NO = MAIN_TRANCHE_NO, positive exposure, and calculated overdue date between P_DATE and next working date minus one. Exclude a row when LEAST(overdue date, loan maturity) falls in an INT or ALL stop interval, without examining CALC_INT_IN_STOP. Reject multiple selected rows and WOFF status through R.
+
+##### 3. Charge determination
+
+Call LOAN_API.GET_AMOUNT_BY_RANGE with operation INT_CALCULATION, account type INT and the calculated loan exposure. This is a configured range lookup, not exposure multiplied by an annual percentage. See [LOAN_API.get_amount_by_range](../loan-api/api-reference.md#get-amount-by-range).
+
+Illustration: regular and overdue principal of 800 and 200 on eligible tranche rows, with a future-grace deduction of 300, yield exposure 700. If the configured range lookup returns 15, the charge is 15. Actual ranges must be obtained from configuration; no tariff is assumed.
+
+A negative returned charge invokes R; zero or NULL skips the charge branch and does not advance the tranche's commission date in this method.
+
+##### 4. Snapshot, history and invoice
+
+For a positive charge, allocate/reuse the loan's transaction FID. Log LOAN_TRANCHE_INFO and LOAN_TRANCHE_PAYMENT_PLAN before changes. Create I-mode tranche history with EOD_SOD = E and INT_AMOUNT equal to the charge, increasing the stored tranche interest bucket. Update the exact INT plan row for the selected document, tranche and new invoice date: PAYMENT_AMOUNT = existing amount + charge, IS_CLOSED = N. When no row is affected, insert an open INT installment with charge, zero paid amount and remaining principal equal to the selected main tranche's regular plus overdue principal. The account type is literal INT, not status-mapped. Update LAST_INT_COM_CALC_DATE on the selected tranche.
+
+##### 5. Accounting and loan-level calculation date
+
+If the charge is positive at loan-loop completion, debit the facility interest subaccount and credit the GL matrix INT_INCOME account resolved with base MAIN, using subaccount 9000 + currency ID on the credit side. Debit and credit amounts both equal the charge; descriptions come from LOAN_REPORT_API. Call LOAN_API.DO_JOURNAL_ENTRY in POST/EOD mode. Register the loan's LAST_INT_COM_CALC_DATE old/new values with ADD_COLUMN_UPDATE, finalize mapped changes, then create I-mode loan history for INT_CALCULATION with the same FID.
+
+##### 6. Transaction scope
+
+No explicit COMMIT, ROLLBACK or batch-error table handling. The per-loan exception handler invokes R with document and SQLERRM. Accounting and mapped-update behavior depend on the delegated routines. No runtime posting or configuration verification is claimed.
+
+**Source reference:** current Body lines 1058–1298; Specification lines 79–82.
 
 **Signature**
 
@@ -633,16 +782,14 @@ Procedure do_int_calculation_by_range(p_min_id number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Lower branch/processing range boundary. |
-| `p_max_id` | IN | Upper branch/processing range boundary. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_min_id` | IN | Inclusive lower branch bound; NULL becomes 0 |
+| `p_max_id` | IN | Inclusive upper branch bound; NULL becomes 999999 |
+| `p_doc_no` | IN | Optional loan selector |
+| `p_date` | IN | Calculation reference date and start of invoice eligibility window |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_TESIS, CS_ACCOUNT, LOAN_ACC_TYPES_PR, LOAN_TRANCHE_INFO, LOAN_STOP_RATIO_INFO, LOAN_TRANCHE_PAYMENT_PLAN, GLBL_TARIH, TRN_BROKER, LOAN_API, LOAN_REPORT_API; [calculate_date](#calculate-date), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 1057–1299.*
+**Errors:** Multiple eligible main tranches, WOFF status or negative charge invokes R; per-loan handler adds document context. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-interest-and-penalties)
 
@@ -653,7 +800,23 @@ Procedure do_int_calculation_by_range(p_min_id number default null,
 
 **Description**
 
-Returns overdue principal and penalty days. Derives overdue principal amount and overdue-day count from tranche plan records at processing date, returning both via OUT parameters and checking for negative results.
+Returns overdue-principal exposure for the specified tranche and overdue age for the overall loan. The two outputs intentionally have different selection scopes in the active query.
+
+##### 1. Eligible rows
+
+Join LOAN_TRANCHE_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by account type. Require exact P_DOC_NO, HAS_PAYMENT_PLAN_YN = Y, IS_CLOSED = N, and account group OVD_MAIN or OVD_INT. The outer WHERE has no active tranche-number predicate and no plan-date cutoff.
+
+##### 2. Exposure and age formulas
+
+The aggregate exposure is SUM of NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0) only for rows matching P_TRANCHE_NO, OVD_MAIN and PLAN_DATE <= P_DATE. Other selected rows contribute zero. Overdue age is P_DATE - MIN(PLAN_DATE) across all selected open overdue groups and all tranches in the document, including future and zero-amount rows. This is Oracle date subtraction, not a business-day count or an amount-weighted age.
+
+For example, as of 10 December, assume tranche 1 has overdue principal 120 on 5 December and tranche 2 has open overdue interest dated 1 December. Requesting tranche 1 returns 120 and nine days (assuming midnight dates). The age is not restricted to tranche 1. A NULL tranche selector does not wildcard the exposure CASE.
+
+##### 3. Validation and output
+
+If either aggregate amount or age is negative, invoke R. Return NVL(amount,0) and NVL(age,0) via OUT parameters. With no rows, both aggregates are NULL and both outputs become zero. If all selected dates are future, age can be negative and invoke R. No direct DML, COMMIT, ROLLBACK or local exception handler.
+
+**Source reference:** current Body lines 1743–1776; Specification lines 101–105.
 
 **Signature**
 
@@ -669,17 +832,15 @@ procedure get_pen_info_for_calc(p_date                   in date default glbl.ge
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_ovd_amount` | OUT | Returns overdue amount used for penalty calculation. |
-| `p_calculated_pen_day_cnt` | OUT | Returns calculated penalty day count. |
+| `p_date` | IN | Reference date for due principal cutoff and loan-wide age subtraction |
+| `p_doc_no` | IN | Exact loan document |
+| `p_tranche_no` | IN | Exact tranche for overdue-principal exposure only; does not limit age |
+| `p_ovd_amount` | OUT | OUT aggregate due OVD_MAIN exposure for specified tranche, NULL normalized to zero |
+| `p_calculated_pen_day_cnt` | OUT | OUT age from earliest open OVD_MAIN/OVD_INT date across loan, NULL normalized to zero |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 1742–1777.*
+**Errors:** Negative aggregate exposure or overdue age invokes R; SQL errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-interest-and-penalties)
 
@@ -798,7 +959,52 @@ function get_ovd_trs_oper_type(p_date               in date,
 
 **Description**
 
-Applies overdue and transit transitions. Prepares MAIN and INT movement queues for selected branch/document/tranche. Reads transition decisions, account mappings and balances; adjusts tranche plan entries and creates journal/history movements for eligible items.
+Processes tranche overdue/transit transitions in two layers: loan-level accounting and tranche-level plan/balance updates. It prepares a queue first, then processes each selected loan/operation group.
+
+##### 1. Build and commit transition queue
+
+Call private PREPARE_LOANS_FOR_OVD_TRS for MAIN and INT, passing date, branch bounds, document and optional tranche. The helper deletes queue rows by document, plan type and branch range (not tranche), then selects open, nonzero outstanding, plan-enabled tranche installments with PLAN_DATE <= P_DATE, belonging to active tranche-enabled loans not exempted by EOD_PROGRAMS_EXCEPTION with NVL(OPER_TABLE,'LO') = LO. MAIN includes MAIN/MAIN_TRS/OVD_MAIN groups; INT includes INT/INT_TRS/OVD_INT. The helper calculates regular/transit and overdue exposure via document-partitioned windows, not separate tranche totals, and derives PLAN_DATE_MAX for non-overdue groups. It uses the tranche's grace end and date rule, contract/product thresholds and flags, and calls GET_OVD_TRS_OPER_TYPE. Only classified rows are inserted. The public method commits after both preparations, before processing any groups.
+
+##### 2. Group operations and prepare snapshots
+
+Iterate distinct document, operation, loan status, product, maturity, branch, offer and grace-in-transit flag from the queue, applying document and branch filters. The public group cursor does not reapply a tranche filter. Clear LOAN_API metadata, remove previous batch errors for the selected operation/document, clear journal collection and local tranche movement record. Reject missing product code and allocate FID. Snapshot both tranche info and tranche payment plan for every distinct queued tranche of the document/operation.
+
+Check for OVD_MAIN when operation is OVERDUE, or MAIN_TRS when TRANSIT, in CS_ACCOUNT. If none exist, call LOAN_API.CREATE_ACCOUNT with document, operation and FID. This is a representative account check, not verification of every mapped account.
+
+##### 3. Build loan-level journal and update installments
+
+Aggregate queue plan amounts by document, operation and account type. Join LOAN_OVERDUE_MAPPING filtered by grace-in-transit flag and map its source/destination account types from NORM to current status. Resolve source/destination CS_ACCOUNT through outer joins. For each positive aggregate, append a journal pair: debit destination, credit source, equal amount. Missing joined account coordinates are not explicitly checked at this point.
+
+For matching open plan rows (document, tranche, account type, plan date, operation, due by P_DATE), close the source row by FID with PAYMENT_AMOUNT = NVL(PAID_AMOUNT,0). Add its original outstanding amount to the same document/tranche/date/destination type, setting IS_CLOSED = N and the corresponding overdue or transit date to P_DATE (other date NULL). Insert a destination row when none was updated, with zero paid, preserved remaining amount and schedule-update type. The insert does not explicitly preserve the grace flag. The plan loop runs even for a nonpositive journal aggregate.
+
+Example: source scheduled 200 and paid 50 transfers outstanding 150. The source remains closed at 50; a destination with scheduled amount 40 becomes 190. This example assumes one matching source/destination row.
+
+##### 4. Supplementary calculated transit interest
+
+For OVERDUE, derive the amount by summing distinct TRS_CALC_INT_AMOUNT per queued tranche, then summing across tranches. Find literal TRS_CALC_INT and OVD_CALC_INT account rows with a matching status-mapped configuration and grace flag. When the sum is nonzero, add a debit to OVD_CALC_INT and credit to TRS_CALC_INT for that amount. The additional mapping query does not explicitly restrict its operation code. This amount is derived from the queue, not independently refreshed from the account balance.
+
+##### 5. Posting and loan history
+
+Resolve caller by operation, call LOAN_API.DO_JOURNAL_ENTRY in POST/EOD mode, finalize additional information and create I-mode loan history with EOD_SOD = E, using the allocated FID and P_DATE. The wrapper does not explicitly assert that each queued amount produced a journal pair.
+
+##### 6. Tranche movement reconstruction
+
+Group queued rows per document, tranche and operation, map each account type back to NORM, and sum amounts for MAIN, INT, MAIN_TRS, INT_TRS, OVD_MAIN and OVD_INT. Let M,I,MT,IT,OM,OI denote these sums and C the distinct summed calculated transit interest. The active assignments are:
+
+| Operation and flag | MAIN / INT deltas | MAIN_TRS / INT_TRS deltas | OVD_MAIN / OVD_INT deltas | OVD_CALC_INT / TRS_CALC_INT deltas |
+|---|---|---|---|---|
+| TRANSIT, Y | -M / -I | M+OM / I+OI | -OM / -OI | 0 / 0 |
+| TRANSIT, other | M+OM / I+OI | Not reassigned | -OM / -OI | Not reassigned |
+| OVERDUE, Y | -M / -I | -MT / -IT | M+MT / I+IT | C / -C |
+| OVERDUE, other | -M / -I | Not reassigned | M+MT / I+IT | Not reassigned |
+
+The record is cleared at group start, not within the per-tranche loop. A non-reassigned field is not necessarily freshly zero; CREATE_TRANCHE_HISTORY normalizes NULL input deltas to zero for its balance update. Its I-mode insert receives the raw assigned values. The history call uses zero penalty and virtual-interest deltas. These are literal assignments, not a corrected or generalized transition formula.
+
+##### 7. Follow-up correction, control and transactions
+
+If loan maturity > P_DATE, call OVD_AMOUNT_CORRECTION with the current FID as caller. This may further reconcile overdue principal against overdue interest. Then invoke tranche DO_PLAN_CONTROL using its default date. Commit each group. On group exception, rollback, log the batch error with FID, P_DATE, operation, P_MIN_ID and document. FID is not reset before every early group action. Finally call HAS_BATCH_ERROR for OVERDUE and TRANSIT separately. Preparation and previous successful groups remain committed; the exact reporting behavior of the external utility is not established here.
+
+**Source reference:** current Body lines 1300–1741; private queue helper lines 105–251; Specification lines 95–99.
 
 **Signature**
 
@@ -814,17 +1020,15 @@ Procedure do_overdue_transit_operation(p_min_id     number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Lower branch/processing range boundary. |
-| `p_max_id` | IN | Upper branch/processing range boundary. |
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_min_id` | IN | Inclusive lower branch bound; NULL becomes 0; used in batch error calls |
+| `p_max_id` | IN | Inclusive upper branch bound; NULL becomes 999999 |
+| `p_doc_no` | IN | Optional document filter for preparation, group selection and final error checks |
+| `p_tranche_no` | IN | Optional tranche filter for queue insertion; not reapplied by outer group cursor |
+| `p_date` | IN | Transition date, due cutoff and history date; final plan control uses its own default |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_OVERDUE_TRANSIT_QUEUE, LOAN_OVERDUE_MAPPING, LOAN_TRANCHE_PAYMENT_PLAN, LOAN_TRANCHE_INFO, KRD_TEKLIF_DETAY, PKRD_TURKOD_PR, CS_ACCOUNT, EOD_PROGRAMS_EXCEPTION, TRN_BROKER, LOAN_API, GNI_UTILITY; [get_ovd_trs_oper_type](#get-ovd-trs-oper-type), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history), [ovd_amount_correction](#ovd-amount-correction). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 1299–1742.*
+**Errors:** Missing product or delegated failure is handled within the group by rollback and batch logging; queue preparation/final utility failures are outside that handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-overdue-and-transit)
 
