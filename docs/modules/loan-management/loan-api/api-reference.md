@@ -153,6 +153,7 @@ Captures transaction metadata and loan operation history, and supports reversal 
 **Procedures**
 - [clear_addtional_data](#clear-addtional-data)
 - [add_additional_group](#add-additional-group)
+- [end_additional_group](#end-additional-group)
 - [add_additional_info](#add-additional-info-1) — varchar2, varchar2
 - [add_additional_info](#add-additional-info-2) — varchar2, date
 - [add_column_update](#add-column-update-1) — varchar2, varchar2
@@ -3897,8 +3898,31 @@ function get_gl_value(p_parameter_name in varchar2) return varchar2;
 
 **Description**
 
-Resets or changes the state of the package-level collection used for additional loan transaction data. The optional state parameter controls how the pending information is cleared or prepared for a subsequent operation. This routine manages in-memory update metadata rather than directly updating a repayment schedule.
+Initializes the session-level additional-information workspace for a new loan operation. This workspace combines JSON output, pending mapped-column changes, generated update statements and table snapshot references.
 
+##### 1. Initialization sequence
+
+The procedure logs the requested state through RUHA3H.LOG, calls APEX_JSON.INITIALIZE_CLOB_OUTPUT, then opens a root JSON object. It deletes every entry in G_COLUMN_UPDATES, G_UPDATE_QUERYS and G_TABLE_LOGS, regardless of the supplied state. Finally it assigns P_STATE to G_ADDITIONAL_INFO_STATE.
+
+This is a reset of package and JSON-building state, not a rollback of database changes already made by earlier calls. Calling it while an unfinished operation is being assembled discards the pending collections. The routine does not explicitly free previous CLOB output before initializing new output.
+
+##### 2. State contract
+
+| State | Meaning in the surrounding implementation |
+|---|---|
+| CLEAR | Default initial state; accepted by tag and column registration |
+| INIT | State after successful tag or column registration |
+| REVERSE | Accepted by finalization; assigned by REVERSE_UPDATE after registering restoration values |
+| FINISH | Assigned by finalization; accepted by history creation for I/U transactions |
+| NULL | Used by CREATE_LOAN_HISTORY after extracting/freeing output |
+
+The procedure itself accepts arbitrary P_STATE values; it performs no validation. Downstream registration accepts only CLEAR/INIT and finalization accepts CLEAR/INIT/REVERSE. These restrictions belong to the downstream routines, not to this reset.
+
+##### 3. Lifecycle and effects
+
+A normal mapped update starts here, registers information and changes, calls FINALIZE_ADDTIONAL_PROCESS, then CREATE_LOAN_HISTORY where required by the caller. CREATE_LOAN_HISTORY closes the root object and extracts/freezes the JSON output for its I/U insertion path. The reset does not itself persist JSON or issue DML, COMMIT or ROLLBACK. Package state is session-specific; callers sharing a session must not interleave unrelated operations in the same workspace.
+
+**Source reference:** Body lines 1570–1583 and 5490–5511; Specification line 134.
 
 **Signature**
 
@@ -3910,11 +3934,11 @@ procedure clear_addtional_data(p_state varchar2 default 'CLEAR');
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_state` | IN | Supplied `p_state` input (varchar2) |
+| `p_state` | IN | State assigned after unconditional workspace reset; defaults to CLEAR |
 
-**Dependencies:** `RUHA3H` · [Dependency register](dependencies.md).
+**Dependencies:** RUHA3H.LOG, APEX_JSON; [finalize_addtional_process](#finalize-addtional-process), [create_loan_history](#create-loan-history).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business validation; logging or JSON initialization errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -3927,8 +3951,27 @@ procedure clear_addtional_data(p_state varchar2 default 'CLEAR');
 
 **Description**
 
-Starts a named group within the additional-information structure used for loan transaction history. The optional tag identifies the group under which subsequent values are collected. It prepares metadata for later history or mapped-update processing rather than posting a financial transaction.
+Opens a JSON object inside the active additional-information document, allowing related tags to be represented together rather than as unrelated root properties.
 
+##### 1. Group creation
+
+The procedure logs the current state and calls APEX_JSON.OPEN_OBJECT(P_TAG_NAME). A non-NULL name is used for the object's property name in an enclosing object; NULL is passed directly to APEX_JSON, whose valid unnamed-object usage depends on the enclosing JSON context. The package's private ADD_ADDITIONAL_MAIN_GROUP / END_ADDITIONAL_MAIN_GROUP routines open and close arrays; those helpers are not public declarations.
+
+##### 2. Grouping example
+
+After initialization, opening a group named CALCULATION, registering a text tag RATE with value 12, and calling END_ADDITIONAL_GROUP builds a nested object conceptually equivalent to the fragment below:
+
+```json
+{"CALCULATION":{"RATE":"12"}}
+```
+
+This illustrates the object layout, not a complete stored history document; finalization may add OLD, NEW and LOGGING properties.
+
+##### 3. State and effects
+
+The method does not check or change G_ADDITIONAL_INFO_STATE, validate the tag, or close the group automatically. Callers must maintain balanced JSON nesting and use [end_additional_group](#end-additional-group) before proceeding with root-level finalization. There is no direct database access or transaction control. Logging and APEX_JSON exceptions are not locally handled.
+
+**Source reference:** Body lines 1584–1607; Specification line 136.
 
 **Signature**
 
@@ -3940,11 +3983,50 @@ procedure add_additional_group(p_tag_name varchar2 default null);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
+| `p_tag_name` | IN | Optional name of the JSON object to open; passed unchanged to APEX_JSON |
 
-**Dependencies:** `RUHA3H` · [Dependency register](dependencies.md).
+**Dependencies:** RUHA3H.LOG, APEX_JSON.OPEN_OBJECT; [end_additional_group](#end-additional-group).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business validation; invalid JSON nesting or logging failures may propagate. See [Error Handling](error-handling.md).
+
+[↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
+
+---
+
+<a id="end-additional-group"></a>
+#### end_additional_group
+
+**Type:** Procedure
+
+**Description**
+
+Closes the current JSON object in the additional-information output. It is the public counterpart of [add_additional_group](#add-additional-group).
+
+##### 1. Closing behavior
+
+The routine logs the current G_ADDITIONAL_INFO_STATE and invokes APEX_JSON.CLOSE_OBJECT. It does not take a group name; the JSON writer's nesting stack determines which object is closed. It does not close an array or automatically close all open groups.
+
+##### 2. Usage and state
+
+Use after completing the properties of a previously opened group. For nested groups, close them in reverse opening order. The method does not validate that a group rather than the root object is currently open and does not change the state. Incorrect nesting can leave subsequent finalization or history serialization invalid.
+
+##### 3. Effects and errors
+
+No direct database access, DML, COMMIT or ROLLBACK. No local exception handler; failures from logging or the JSON writer can propagate.
+
+**Source reference:** Body lines 1608–1614; Specification line 137.
+
+**Signature**
+
+```sql
+procedure end_additional_group;
+```
+
+**Parameters:** None.
+
+**Dependencies:** RUHA3H.LOG, APEX_JSON.CLOSE_OBJECT; [add_additional_group](#add-additional-group).
+
+**Errors:** No explicit business error; JSON nesting and logging errors may propagate.
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -3957,8 +4039,23 @@ procedure add_additional_group(p_tag_name varchar2 default null);
 
 **Description**
 
-Adds a string-valued tag to the pending transaction additional-information collection. The tag name and text value are retained for subsequent serialization, history recording or related mapped-update processing. This overload accepts `VARCHAR2` data and does not itself perform loan payment allocation.
+Registers a textual metadata value in the active JSON object for later loan operation history. This overload writes directly to the APEX_JSON output rather than registering a database column update.
 
+##### 1. State validation
+
+The routine logs the state, tag and supplied value. It accepts only CLEAR or INIT, using NVL(state,'X') for the check. Otherwise it resets the state to NULL and invokes R with an incomplete-usage message requiring CLEAR_ADDTIONAL_DATA before update operations.
+
+##### 2. JSON serialization
+
+APEX_JSON.WRITE(P_TAG_NAME, P_VALUE, TRUE) writes the property in the current open JSON object, including an explicit JSON null for NULL values. The VARCHAR2 overload treats numeric-looking values as strings; it does not convert them to numeric JSON values. The routine does not validate the tag against LOAN_HISTORY_MAPPING. For example, CALLER_TX_FID may be supplied by another loan operation as contextual metadata; this tag is later used by REVERSE_UPDATE to identify related transactions.
+
+The successful path sets G_ADDITIONAL_INFO_STATE to INIT. A group opened by ADD_ADDITIONAL_GROUP determines where the property is written. No separate validation of duplicate tag names is performed here.
+
+##### 3. Persistence and errors
+
+The output remains in the JSON-building workspace until the surrounding history workflow extracts it. Unlike ADD_COLUMN_UPDATE, this method does not stage table/column assignments. It performs no direct DML or transaction control. The state-check error is explicit; its Oracle error number and propagation depend on R. The logging and JSON calls have no local exception handler.
+
+**Source reference:** Body lines 1616–1629; Specification line 138.
 
 **Signature**
 
@@ -3970,12 +4067,12 @@ procedure add_additional_info(p_tag_name varchar2, p_value varchar2);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
-| `p_value` | IN | Supplied `p_value` input (varchar2) |
+| `p_tag_name` | IN | JSON property name in the current open object |
+| `p_value` | IN | Text to serialize; NULL is explicitly emitted as JSON null |
 
-**Dependencies:** `RUHA3H` · [Dependency register](dependencies.md).
+**Dependencies:** RUHA3H.LOG, APEX_JSON.WRITE; [clear_addtional_data](#clear-addtional-data).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid workspace state invokes R; JSON or logging errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -3988,8 +4085,17 @@ procedure add_additional_info(p_tag_name varchar2, p_value varchar2);
 
 **Description**
 
-Adds a date-valued tag to the pending transaction additional-information collection. It records the tag and date using the package's date representation so they can be included with subsequent transaction history. This overload differs from the string-valued variant in the type and formatting of its value.
+Provides the DATE overload of [add_additional_info](#add-additional-info-1), using a consistent textual calendar-date representation for transaction metadata.
 
+##### 1. Date conversion
+
+The input is formatted with TO_CHAR(P_VALUE, 'dd.mm.yyyy') and passed with the original tag to the VARCHAR2 overload. For example, a date representing 9 December 2026 at 15:30 is written as the string 09.12.2026. The time-of-day component is not retained. A NULL date converts to NULL and the delegated JSON writer requests explicit null serialization.
+
+##### 2. Inherited behavior
+
+The delegated overload checks that the state is CLEAR or INIT, writes into the current JSON object and sets INIT on success. It logs the tag and formatted value. This wrapper has no independent initialization, validation, database DML or transaction control. The state-check error can propagate from the delegated call; the wrapper does not catch it.
+
+**Source reference:** Body lines 1631–1635; Specification line 139.
 
 **Signature**
 
@@ -4001,12 +4107,12 @@ procedure add_additional_info(p_tag_name varchar2, p_value date);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
-| `p_value` | IN | Supplied `p_value` input (date) |
+| `p_tag_name` | IN | JSON property name forwarded to the text overload |
+| `p_value` | IN | Date serialized as dd.mm.yyyy; time component discarded |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** [add_additional_info — VARCHAR2 overload](#add-additional-info-1).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** Inherits the delegated overload's state and serialization errors. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -4019,8 +4125,31 @@ procedure add_additional_info(p_tag_name varchar2, p_value date);
 
 **Description**
 
-Registers a proposed change to a mapped loan field with its old and new string values. The routine resolves the tag against `LOAN_HISTORY_MAPPING` and, where applicable, tranche information, so the change can later be applied and reversed. It prepares update metadata rather than independently executing the full mapped-update transaction.
+Stages a change to a loan or tranche field using a configured tag-to-column mapping. It records old and proposed new values in package memory; it neither updates the target field nor checks the old value against the current database value.
 
+##### 1. Workspace validation and mapping resolution
+
+The procedure logs the tag, old/new values, tranche number and current state. CLEAR and INIT are the only accepted registration states. Any other state is reset to NULL and R is invoked.
+
+The routine selects exactly one LOAN_HISTORY_MAPPING row matching TAG_NAME and HAS_TRANCHE_NO: N for a NULL tranche number and Y for a supplied tranche number. Any lookup exception, including no row or multiple rows, is converted to the tag-not-declared message. DATA_TYPE = 'UNKNOWN' is explicitly rejected. The remaining data types are not fully validated at this stage; finalization performs conversion.
+
+##### 2. Collection indexing and tranche identification
+
+Let M be MAX(FID) over LOAN_HISTORY_MAPPING. For a non-tranche change the working rank is zero. For a tranche change, the routine finds the document owning P_TRANCHE_NO in LOAN_TRANCHE_INFO and determines the tranche's ROW_NUMBER within that document ordered by TRANCHE_NO.
+
+The collection index is rank × M + mapping FID. For example, with M = 100 and FID = 7, a non-tranche update occupies index 7, while the second tranche occupies index 207. These are illustrative values. The calculation depends on valid mapping FIDs and an unambiguous tranche lookup; the tranche SELECT has no dedicated exception handler.
+
+##### 3. Stored record and replacement behavior
+
+G_COLUMN_UPDATES at the calculated index stores TAG_NAME, TRANCHE_NO, TABLE_NAME, COLUMN_NAME, DATA_TYPE, OLD_VALUE and NEW_VALUE. The target table and column come from configuration, not directly from caller arguments. A subsequent registration at the same index replaces the entire previous record, including its old value; it is not an append-only history of every intermediate change. The state then becomes INIT.
+
+##### 4. Deferred update and reversal
+
+[finalize_addtional_process](#finalize-addtional-process) compares the staged values, serializes OLD/NEW and executes the generated updates. [reverse_update](#reverse-update) uses the same mapping path to stage restoration values. The collection stores old and new values in VARCHAR2(1000) fields, so oversized inputs can fail on assignment.
+
+This method reads LOAN_HISTORY_MAPPING and, for tranche-specific changes, LOAN_TRANCHE_INFO. No direct target-table DML, COMMIT or ROLLBACK occurs. The caller is responsible for supplying a correct old value; it is not independently retrieved or verified here.
+
+**Source reference:** Body lines 1637–1697; Specification lines 141–144.
 
 **Signature**
 
@@ -4035,14 +4164,14 @@ procedure add_column_update(p_tag_name   varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
-| `p_old_value` | IN | Supplied `p_old_value` input (varchar2) |
-| `p_new_value` | IN | Supplied `p_new_value` input (varchar2) |
-| `p_tranche_no` | IN | Tranche identifier |
+| `p_tag_name` | IN | Configured logical tag used to resolve target table, column and data type |
+| `p_old_value` | IN | Caller-supplied previous value retained for history/reversal |
+| `p_new_value` | IN | Proposed new text value converted at finalization |
+| `p_tranche_no` | IN | Optional tranche number; determines mapping scope and collection rank |
 
-**Dependencies:** `RUHA3H` · [Dependency register](dependencies.md).
+**Dependencies:** RUHA3H.LOG, LOAN_HISTORY_MAPPING, LOAN_TRANCHE_INFO; [finalize_addtional_process](#finalize-addtional-process).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid state, mapping lookup failure and UNKNOWN data type invoke R; tranche lookup and collection assignment errors can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -4055,8 +4184,21 @@ procedure add_column_update(p_tag_name   varchar2,
 
 **Description**
 
-Registers an old and a new date value for a mapped loan field. It uses the same additional-update workflow as the string overload while preserving date semantics for later application and reversal. The optional tranche number identifies tranche-specific changes where relevant.
+Stages a mapped DATE field change by converting both dates to strings and delegating to the VARCHAR2 registration overload.
 
+##### 1. Formatting and registration
+
+The old and new values are converted separately with TO_CHAR(value, 'dd.mm.yyyy'). The tag and tranche number are forwarded unchanged by name to [add_column_update](#add-column-update-1). NULL dates remain NULL. For example, 9 December 2026 14:00 and 10 December 2026 09:00 become 09.12.2026 and 10.12.2026.
+
+##### 2. Precision and mapping implications
+
+Time-of-day is discarded. Dates differing only in time can therefore become equal strings and be skipped during normal finalization. The wrapper does not force the configured mapping DATA_TYPE to DATE; the mapping controls how the value is later rendered into SQL. Correct DATE mappings are necessary for the expected TO_DATE conversion during finalization.
+
+##### 3. Effects and errors
+
+The delegated overload checks workspace state, resolves the mapping and stages the values in G_COLUMN_UPDATES. This wrapper contains no direct DML or transaction control and does not intercept mapping or state errors.
+
+**Source reference:** Body lines 1699–1708; Specification lines 145–148.
 
 **Signature**
 
@@ -4071,14 +4213,14 @@ procedure add_column_update(p_tag_name   varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
-| `p_old_value` | IN | Supplied `p_old_value` input (date) |
-| `p_new_value` | IN | Supplied `p_new_value` input (date) |
-| `p_tranche_no` | IN | Tranche identifier |
+| `p_tag_name` | IN | Configured logical tag passed to the text registration overload |
+| `p_old_value` | IN | Previous date formatted as dd.mm.yyyy |
+| `p_new_value` | IN | New date formatted as dd.mm.yyyy |
+| `p_tranche_no` | IN | Optional tranche number forwarded unchanged |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** [add_column_update — VARCHAR2 overload](#add-column-update-1).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** Inherits mapping and state errors from the delegated overload. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -4091,8 +4233,56 @@ procedure add_column_update(p_tag_name   varchar2,
 
 **Description**
 
-Applies the pending mapped field changes collected for a specified loan document and offer identifier. The procedure resolves target fields from the stored mapping metadata and constructs the required updates, including tranche handling where applicable. The resulting transaction metadata is retained for history and possible reversal; dynamic updates require careful authorization and transaction review.
+Applies staged mapped-column changes and writes audit metadata into the active JSON output. This is the point at which staged changes become actual database UPDATE statements. It does not itself insert LOAN_OPERATION_HISTORY or commit.
 
+##### 1. Entry state and change eligibility
+
+The routine requires G_ADDITIONAL_INFO_STATE to be CLEAR, INIT or REVERSE; otherwise it invokes R. It iterates through G_COLUMN_UPDATES in associative-array order. During ordinary processing, an entry qualifies when NVL(old_value,'null') differs from NVL(new_value,'null'). In REVERSE state every staged entry qualifies. The string sentinel means a NULL value and the literal text null compare as equal in normal mode.
+
+##### 2. Loan-level OLD and NEW metadata
+
+The procedure opens an OLD JSON object and writes qualifying non-tranche old values using explicit-null serialization. It then opens NEW, writes their new values, and builds one UPDATE statement per mapped target table in G_UPDATE_QUERYS. Each additional column mapped to the same table is appended to its SET clause. Tranche numbers are collected separately without duplicates.
+
+##### 3. SQL value conversion
+
+The private DATA_TYPED_VALUE helper renders NULL as the unquoted SQL literal null. NUMBER uses FMT_NUM (TO_CHAR, leading-zero handling for magnitudes below one, comma-to-dot replacement); DATE uses TO_DATE with dd.mm.yyyy; VARCHAR2 and CHAR are wrapped in single quotes. Other types invoke R. These are constructed SQL expressions, not bound parameters. Number conversion depends on valid numeric input and session settings. The string path does not escape embedded apostrophes; mapping integrity and value handling require review before use with unrestricted input.
+
+##### 4. Allowed targets and row selection
+
+| Scope | Permitted target | WHERE predicate |
+|---|---|---|
+| Loan | KRD_TEKLIF_DETAY, KRD_TESIS, KRD_ODEME_PLAN | SENED_NO = P_DOC_NO |
+| Offer | KRD_TEKLIF | TEKLIF_ID = P_OFFER_ID |
+| Tranche | LOAN_TRANCHE_INFO | DOC_NO = P_DOC_NO and TRANCHE_NO = current tranche |
+
+Other mapped table names trigger R. Target column names are taken directly from mapping metadata. Statements are executed via EXECUTE IMMEDIATE. On execution failure, the generated statement is passed to P and R is invoked with the target table name. Neither affected-row count nor the current database value is checked against the recorded old value. The predicates alone determine which rows are updated.
+
+##### 5. Tranche-specific changes
+
+If qualifying tranche changes exist, a TRANCHES JSON object is opened. Each tranche number becomes a nested object key with its own OLD and NEW properties. G_UPDATE_QUERYS is reset for each tranche, then rebuilt from that tranche's changes and executed using the tranche-specific predicate. Loan-level updates have already been executed before the tranche loop.
+
+##### 6. Snapshot references and final state
+
+The routine appends a LOGGING array containing the table names in G_TABLE_LOGS (registered by TABLE_LOG_OPERATION). It sets the package state to FINISH. It does not close the root JSON object or read/free the CLOB output. CREATE_LOAN_HISTORY handles those steps when inserting/updating an I/U history operation.
+
+Illustrative metadata fragment for a mapped loan field and one tranche:
+
+```json
+{
+  "OLD": {"FIELD_A": "10"},
+  "NEW": {"FIELD_A": "15"},
+  "TRANCHES": {"123": {"OLD": {"FIELD_B": "2"}, "NEW": {"FIELD_B": "3"}}},
+  "LOGGING": ["LOAN_PAYMENT_PLAN"]
+}
+```
+
+The tags and values in this example are hypothetical; the actual mapping configuration defines the permitted tags.
+
+##### 7. Transaction boundary and operational caveats
+
+No explicit COMMIT or ROLLBACK appears in this routine. If a later statement fails after earlier statements have succeeded, the routine does not itself undo the preceding changes; the surrounding transaction and R implementation determine the outcome. It also does not clear the staged collections after FINISH; the next initialization resets them. Do not equate FINISH with a committed transaction.
+
+**Source reference:** Body lines 1726–1996; Specification lines 153–154.
 
 **Signature**
 
@@ -4105,12 +4295,12 @@ procedure finalize_addtional_process(p_doc_no   varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_offer_id` | IN | Supplied `p_offer_id` input (varchar2) |
+| `p_doc_no` | IN | Loan document identifier used in loan and tranche UPDATE predicates |
+| `p_offer_id` | IN | Offer identifier used in the KRD_TEKLIF UPDATE predicate |
 
-**Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
+**Dependencies:** APEX_JSON, RUHA3H.LOG, LOAN_TRANCHE_API.G_LOAN_TRANCHE_TAB, dynamic SQL; [add_column_update](#add-column-update-1), [create_loan_history](#create-loan-history).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** Invalid state, unsupported data type/table and failed UPDATE invoke R. No local rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -4123,8 +4313,33 @@ procedure finalize_addtional_process(p_doc_no   varchar2,
 
 **Description**
 
-Reverses mapped loan-field changes recorded under a specified transaction identifier. It loads the transaction's additional history information, resolves the corresponding table and column mappings and reconstructs previous values. The procedure applies those prior values through the mapped-update mechanism rather than assuming every change can be reversed by simply deleting a history row.
+Restores mapped loan and tranche fields from the OLD values recorded in a historical loan operation, restores logged table snapshots and requests deletion of related caller-linked operations. It reuses the current mapping and finalization machinery rather than replaying the original SQL.
 
+##### 1. Load original operation and loan identity
+
+The routine selects DOC_NO, ADDITIONAL_INFO and TRN_DATE from LOAN_OPERATION_HISTORY by TX_FID. Any lookup failure invokes R. It then obtains TEKLIF_ID from KRD_TEKLIF_DETAY by document number; any failure sets the offer identifier to the literal X instead of raising an error at that point. This fallback can affect offer-level restoration.
+
+##### 2. Related operation deletion
+
+Before initializing the restoration workspace, the routine finds history rows with the same document and original transaction date whose ADDITIONAL_INFO.CALLER_TX_FID equals P_TX_FID. It invokes DO_DELETE_OPERATION for each related transaction, using that procedure's default controls. The cursor specifies no ORDER BY or explicit cycle protection. The behavior and transaction effects of child deletion depend on that procedure.
+
+##### 3. Restore logged tables
+
+After CLEAR_ADDTIONAL_DATA, parse the original JSON and extract NEW, OLD and LOGGING. For each entry in the LOGGING array (zero-based JSON indexes), call TABLE_LOG_OPERATION with RESTORING, passing the original document, table name and transaction ID. This restores table snapshots according to the delegated routine's table-specific implementation.
+
+##### 4. Register previous values
+
+For every key present in the root NEW object, the procedure registers a mapped update with old input NULL and new input equal to the original OLD object's string value for that key. For each nested TRANCHES object entry, it repeats the process with the tranche number converted from the object key. The old values are retrieved from history; current mapping configuration is used to resolve target fields.
+
+For example, an original change from 10 to 15 is reversed by staging NULL as the old input and 10 as the new value. This is not a comparison against the current database value 15. A later unrelated update is not detected by this procedure itself.
+
+##### 5. Finalization and transaction effects
+
+Set G_ADDITIONAL_INFO_STATE to REVERSE, then call FINALIZE_ADDTIONAL_PROCESS with the original document and resolved offer identifier. REVERSE mode forces processing of staged entries even if their old and new values compare equal. The method does not itself delete the original history record, reverse all possible journal entries, or explicitly commit/rollback; related effects come from the delegated routines and caller.
+
+JSON structure, current mapping availability, retained snapshot rows and related-operation deletion are prerequisites for reliable restoration. There is no local catch-all for JSON parsing or finalization errors.
+
+**Source reference:** Body lines 1998–2107; Specification line 156.
 
 **Signature**
 
@@ -4136,11 +4351,11 @@ procedure reverse_update(p_tx_fid number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier |
+| `p_tx_fid` | IN | Original transaction whose history metadata and snapshots drive restoration |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** JSON_OBJECT_T, JSON_ARRAY_T, [do_delete_operation](#do-delete-operation), [table_log_operation](#table-log-operation), [add_column_update](#add-column-update-1), [finalize_addtional_process](#finalize-addtional-process).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** History lookup failure invokes R; offer lookup falls back to X. JSON, mapping, restore and child-operation errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -4225,8 +4440,23 @@ procedure update_loan_history(p_tx_fid number);
 
 **Description**
 
-Retrieves a stored additional-information value from the loan operation history for a specified transaction and tag. It reads the transaction's recorded metadata and extracts the value associated with the requested tag name. The function returns the stored text value without changing the history record.
+Retrieves one root-level metadata property from the JSON associated with a recorded loan transaction.
 
+##### 1. History lookup
+
+SELECT * INTO a LOAN_OPERATION_HISTORY row matches TX_FID to P_TX_FID. The query has no additional filter on loan, date or transaction type; it requires exactly one row. It does not select an arbitrary latest row if multiple records match.
+
+##### 2. JSON extraction
+
+JSON_OBJECT_T.PARSE converts ADDITIONAL_INFO into an object. GET_STRING(P_TAG_NAME) reads the requested property directly from that object. For example, a stored document containing {"CALLER_TX_FID":"12345","OLD":{"STATUS":"NORM"}} can be queried for CALLER_TX_FID to obtain 12345 as text. The method does not traverse dotted paths or nested OLD/NEW/TRANCHES objects explicitly.
+
+Missing or incompatible keys follow the Oracle JSON getter's behavior; the function supplies no custom fallback or error handling. Missing history, duplicate history, malformed JSON and conversion errors are likewise not intercepted locally.
+
+##### 3. Data and transaction effects
+
+Reads LOAN_OPERATION_HISTORY only. No DML, COMMIT or ROLLBACK. The returned value is the string extracted by the Oracle JSON getter, not a reconstructed business record.
+
+**Source reference:** Body lines 1710–1724; Specification lines 150–151.
 
 **Signature**
 
@@ -4239,14 +4469,14 @@ function get_additional_info(p_Tx_fid number, p_tag_name varchar2)
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Tx_fid` | IN | Transaction identifier |
-| `p_tag_name` | IN | Supplied `p_tag_name` input (varchar2) |
+| `p_Tx_fid` | IN | Transaction identifier; history lookup must match one row |
+| `p_tag_name` | IN | Root JSON property name passed to GET_STRING |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 value from JSON_OBJECT_T.GET_STRING(P_TAG_NAME).
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OPERATION_HISTORY, JSON_OBJECT_T.
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No local exception handler; lookup and JSON processing failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
