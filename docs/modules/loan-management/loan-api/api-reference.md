@@ -531,8 +531,34 @@ procedure do_loan_status_control(p_branch_no   in number,
 
 **Description**
 
-Loads and optionally resets shared package-level loan data for the specified document number. It retrieves the associated offer, loan detail, facility and repayment-plan records from `KRD_TEKLIF`, `KRD_TEKLIF_DETAY`, `KRD_TESIS` and `KRD_ODEME_PLAN`. Missing or invalid required records are reported instead of silently initializing incomplete loan state.
+Initializes the session's package-level loan records for a specified document. It avoids repeated lookups when the cached document matches, unless the caller explicitly requests a reset.
 
+##### 1. Validate document and decide whether to reload
+
+If P_DOC_NO is NULL, call M# with the null-document message, call S# with DOC_NO, and raise FINALIZE. Otherwise reload only when NVL(G_KTD.SENED_NO,'X') differs from P_DOC_NO or P_RESET is true. A NULL BOOLEAN reset does not force a reload. A matching document with P_RESET = FALSE keeps the existing package values; it does not verify freshness against current database records.
+
+##### 2. Load related records in dependency order
+
+| Global variable | Table | Lookup key |
+|---|---|---|
+| G_KTD | KRD_TEKLIF_DETAY | SENED_NO = P_DOC_NO |
+| G_KTE | KRD_TEKLIF | TEKLIF_ID = G_KTD.TEKLIF_ID |
+| G_KTS | KRD_TESIS | SENED_NO = G_KTD.SENED_NO |
+| G_KOP | KRD_ODEME_PLAN | SENED_NO = G_KTD.SENED_NO |
+
+Each SELECT * INTO requires exactly one row. Each lookup block catches all exceptions and invokes R with its table-specific invalid-record message. The routine loads the full records rather than a subset of fields.
+
+For example, initialization for loan L1 followed by a database change to L1 and another initialization for L1 with reset FALSE continues using cached values, assuming no intervening reset. Calling with TRUE reloads all four records.
+
+##### 3. Failure cleanup
+
+The outer WHEN OTHERS clears G_KTD, G_KTE, G_KTS and G_KOP by assigning NULL, calls M# with the initialization error and SQLERRM, calls S#('DOC_NO') and raises FINALIZE. This handler also covers the explicit NULL-document exception raised in the executable block. Exact message accumulation and exception semantics depend on the external helpers and package declarations.
+
+##### 4. State and transaction effects
+
+No direct DML, COMMIT or ROLLBACK. The result is package/session state rather than an OUT parameter. Database rollback does not automatically restore package variables. Callers needing fresh values should request reset, as [UPDATE_PAYMENT_PLAN](#update-payment-plan) does. The literal X used for the cache comparison is not a validated document sentinel.
+
+**Source reference:** Body lines 12313–12374.
 
 **Signature**
 
@@ -545,12 +571,12 @@ Procedure init_global_variables(p_doc_no varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_reset` | IN | Supplied `p_reset` input (boolean) |
+| `p_doc_no` | IN | Required loan document; determines cached context and lookup keys |
+| `p_reset` | IN | TRUE forces full reload even when cached document matches; default FALSE |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_TEKLIF, KRD_TESIS, KRD_ODEME_PLAN; package globals G_KTD/G_KTE/G_KTS/G_KOP; M#, S#, R and FINALIZE. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing document or invalid lookup is routed through application helpers; outer handler clears all cached records and raises FINALIZE. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -2532,8 +2558,96 @@ Procedure get_created_schedule(p_fid number);
 
 **Description**
 
-Generates a repayment schedule from the supplied loan amount, dates, interest settings, payment periods, grace rules and schedule options. It supports both standard and annuity-related configurations, including optional flow-rate, stop-rate and special-date inputs. The method routes the requested schedule generation into the appropriate calculations and stores or assembles the resulting repayment entries for the chosen target.
+Orchestrates repayment-plan generation from product and schedule-type configuration, normalized rate periods and caller parameters. It writes generated installments into ODEME_PLAN_TMP and optionally copies them into an APEX collection. It is the integration entry point for the standard and annuity algorithms, not a payment or journal-posting routine.
 
+##### 1. Initialize working values and clear the temporary plan
+
+Normalize P_INT_RATIO and P_REMAIN_INT_AMOUNT to zero when NULL. Uppercase the interest convention, defaulting it to X for validation. Only strictly positive explicit annuity and maximum-annuity amounts are retained; other values become NULL. The working payment day defaults to the day of P_MAIN_PYMT_DATE. Working payment periods initially default to one, and the grace patterns are copied into VARCHAR2(100) variables.
+
+P_SAME_ANNUITY is inverted into the annuity algorithm's P_OWN_ANNUITY flag: NVL(P_SAME_ANNUITY,'N') = N gives Y; all other values give N. Before validation, DELETE from ODEME_PLAN_TMP where SENED_NO = P_DOC_NO. An explicitly NULL document does not match rows through equality; the default document when omitted is XXX.
+
+##### 2. Persistent request logging
+
+The private LOG_PARAMETRS procedure is declared PRAGMA AUTONOMOUS_TRANSACTION. It inserts a request record into CREATE_SCHEDULE_PARAMETRS, obtains its FID and commits independently of the caller. It records the original inputs for schedule type, identities, dates, monetary amounts, interest convention, grace and periodicity settings and flags.
+
+The serialization blocks for flow-rate and stop-rate input collections are commented out. The corresponding CLOB locals are not populated in the active path, so these fields are inserted as NULL. P_LAST_INT_CALC_DATE, P_REST_MAIN_PAY_AMOUNT, P_REST_MAIN_PAY_MONTHS and P_SPECIAL_DATES are not recorded by this INSERT. Consequently [get_created_schedule](#get-created-schedule) cannot be assumed to reproduce every input of a request logged by the current implementation. The autonomous log persists even when subsequent schedule generation fails or the caller rolls back.
+
+##### 3. Main input validation and product configuration
+
+| Validation | Active condition |
+|---|---|
+| First payment dates | Both principal and interest start dates must be non-NULL |
+| Payment-day consistency | Different days of month, neither date equal to maturity, and either P_PYMT_DAY is NULL or the month numbers are equal |
+| Interest convention | ACT/ACT, ACT/360, ACT/365, 30/360, 30/365 or 30/360 AZ |
+| Start date | P_BEGIN_DATE must not exceed the earlier first payment date |
+| Maturity | P_END_DATE must be non-NULL |
+
+Failures invoke R, with configured GNI_MESSAGE text for convention/start-date checks. These are the explicit validations; there is no separate general positive-principal or positive-rate validation in this routine.
+
+Product 50001 activates mortgage mode and replaces the working maturity with TRUNC(P_END_DATE,'MM'). Retrieve one LOAN_SCHEDULE_TYPES row by SCHEDULE_NO; lookup failure invokes R. Retrieve the working-day setting from PKRD_TURKOD_PR: NVL(QEYRI_IS_GUNU,1) = 2 gives Y, otherwise N. Any product lookup exception defaults this flag to Y.
+
+##### 4. Payment counts and already-accrued interest interval
+
+Calculate principal and interest period counts separately using GET_PLAN_MONTH_COUNT with their respective first-payment dates, working maturity, day-count convention, working-day flag and the original P_PYMT_DAY. Clamp each count to at least one.
+
+If P_LAST_INT_CALC_DATE is non-NULL and >= P_BEGIN_DATE, initialize the stop-rate collection if necessary and append a stop interval from P_BEGIN_DATE through P_LAST_INT_CALC_DATE + 1. This is passed into the calculation engine to represent an already-calculated interval; the exact treatment is governed by the engine's GET_FACTOR implementation, not by an independent accrual adjustment in this wrapper.
+
+If the flow-rate collection is NULL or empty, construct a single LOAN_FLOW_RATE_TYPE spanning P_BEGIN_DATE to the working maturity, with NULL offer amount, normalized scalar rate and the initially normalized payment periods.
+
+##### 5. Normalize flow-rate boundaries and schedule rules
+
+Process the flow collection in its supplied order. Require the first begin date to equal P_BEGIN_DATE, the last end date to cover at least the working maturity and each subsequent begin date to equal the previous normalized end date. Nonfinal original END_DATE values are increased by one day; the final endpoint is unchanged. Thus original contiguous inclusive ranges such as 1–31 January and 1–28 February become calculation boundaries 1 January–1 February and 1–28 February.
+
+For every normalized record:
+
+- Set OFFER_AMOUNT to NULL even if the original collection supplied a split amount.
+- Set INT_RATIO to NVL(original interval ratio,P_INT_RATIO).
+- Initially take payment periods from the original scalar P_MAIN_PYMT_PERIOD and P_INT_PYMT_PERIOD, not the supplied interval fields. Reject NULL/zero at this stage, before applying schedule-type overrides.
+
+Apply schedule-type metadata to the grace patterns and periods:
+
+| Configuration | Override |
+|---|---|
+| GRACE_TYPE = NONE | Both grace patterns from configuration |
+| GRACE_TYPE = MAIN | Interest grace from configuration; retain principal input |
+| GRACE_TYPE = INT | Principal grace from configuration; retain interest input |
+| DYNAMIC_PERIOD = NONE | Both periodicities from configuration |
+| DYNAMIC_PERIOD = MAIN | Interest periodicity from configuration |
+| DYNAMIC_PERIOD = INT | Principal periodicity from configuration |
+
+For principal period -1, set principal grace to 1-(principal count minus one) when count > 1; in this branch the principal period remains -1. Otherwise clear the grace pattern and change the period to 1. For interest period -1, convert the period to 1 and set a corresponding interest grace range when count > 1, or clear the pattern otherwise. The record is reconstructed with these values. The local scalar payment periods are cleared when there is more than one flow segment; the engines receive the normalized collection.
+
+##### 6. Select the generation engine
+
+| Condition | Source of installments |
+|---|---|
+| Non-NULL P_MEMORANDUM_ID and P_SCHEDULE_NO = 2 | GET_SCHEDULE_FROM_MEMO |
+| No inserted memorandum rows and configured SCHEDULE_TYPE = ANNUITY | GET_ANNUITY_SCHEDULE |
+| No inserted memorandum rows and configured SCHEDULE_TYPE = STANDART | GET_STANDART_SCHEDULE |
+
+The memorandum path records SQL%ROWCOUNT after applying its output filter, so zero retained memorandum rows permit fallback to a configured engine. There is no explicit ELSE error for other schedule-type values and no direct dispatch to GET_SPECIAL_SCHEDULE in this procedure.
+
+The annuity call forwards the normalized positive explicit/maximum annuity, mortgage flag, own-annuity flag, rest-principal settings, remaining interest, rate/stop collections and special dates. The standard call forwards the minimum principal amount and corresponding standard settings. See [get_annuity_schedule](#get-annuity-schedule), [get_standart_schedule](#get-standart-schedule) and [get_schedule_from_memo](#get-schedule-from-memo) for the algorithms.
+
+##### 7. Persist temporary rows and apply return filtering
+
+Insert the engine's principal amount, principal date, interest amount, the same date as interest date, P_DOC_NO, remaining principal and grace flags into ODEME_PLAN_TMP. For NO_ZERO retain rows with ABS(principal) + ABS(interest) > 0 or concatenated grace flags containing Y. Other non-NULL return types retain all rows. A NULL return selector is not equivalent to a non-NO_ZERO value: in memorandum/annuity branches the filter is not true; in the standard branch its OR structure can still retain rows with a Y grace flag.
+
+For example, under NO_ZERO, a row containing principal 0, interest 0 and grace flags N/N is omitted; the same amounts with Y/N are retained. A row with principal 300 and interest 10 is retained. Filtering is based on the engine output before the next configuration-based updates.
+
+##### 8. Apply payment-plan switches and optional APEX output
+
+If MAIN_BY_SCHEDULE = N, set ANAPARA_T_TUTAR to zero and ANAPARA_KALAN_TUTAR to P_OFFER_AMOUNT. If INT_BY_SCHEDULE = N, set FAIZ_T_TUTAR to zero. Both UPDATE statements have no document predicate. Their actual scope depends on the contents and isolation of ODEME_PLAN_TMP; the code does not restrict these statements to the newly generated document.
+
+When P_COLL_NAME is supplied, invoke APEX_050000.WWV_FLOW_COLLECTION.DELETE_MEMBERS for that collection, attribute 2 and value P_DOC_NO. Then call SET_DATA_FROM with a dynamic SELECT of all ODEME_PLAN_TMP rows, a literal NEW_SENED_NO derived from P_DOC_NO (or the string null), and CEMI_ODENISH equal to principal plus interest. The SELECT also lacks a document predicate. The document is concatenated into SQL text without local escaping. The collection mapping and workspace isolation depend on the delegated service and database setup.
+
+##### 9. Transaction and error boundaries
+
+The ordinary procedure does not explicitly commit or roll back its temporary-plan DML. If an exception reaches its outer handler, capture SQLERRM and call the autonomous UPD_LOG_ERROR procedure to store ERR_TEXT and DBMS_UTILITY.FORMAT_ERROR_BACKTRACE in the logged request row, then re-raise. The error-log update commits independently. A failure in declaration-time initialization or in autonomous logging itself is not guaranteed to produce a complete diagnostic record.
+
+P_FK_ID, P_CUSTOMER_NO and P_TX_FID are recorded in the request log but do not directly filter the generated schedule rows. This wrapper does not verify an end-to-end zero remaining balance or post accounting entries. It relies on configured engines and caller-side persistence/validation.
+
+**Source reference:** supplied Body lines 11080–11640 (CREATE_SCHEDULE, before private CREATE_OVERDRAFT_LOANS).
 
 **Signature**
 
@@ -2578,44 +2692,44 @@ procedure create_schedule(p_schedule_no          number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_schedule_no` | IN | Supplied `p_schedule_no` input (number) |
-| `p_coll_name` | IN | Supplied `p_coll_name` input (varchar2) |
-| `p_fk_id` | IN | Supplied `p_fk_id` input (number) |
+| `p_schedule_no` | IN | Schedule-type configuration key; 2 also permits memorandum-plan retrieval |
+| `p_coll_name` | IN | Optional APEX collection populated through SET_DATA_FROM |
+| `p_fk_id` | IN | Foreign-key context recorded in the request log |
 | `p_doc_no` | IN | Loan document identifier |
-| `p_memorandum_id` | IN | Supplied `p_memorandum_id` input (varchar2) |
+| `p_memorandum_id` | IN | Optional memorandum identifier for schedule number 2 |
 | `p_customer_no` | IN | Customer identifier |
 | `p_tx_fid` | IN | Transaction identifier |
-| `p_begin_date` | IN | Supplied `p_begin_date` input (date) |
-| `p_last_int_Calc_Date` | IN | Supplied `p_last_int_Calc_Date` input (date) |
-| `p_main_pymt_date` | IN | Supplied `p_main_pymt_date` input (date) |
-| `p_int_pymt_date` | IN | Supplied `p_int_pymt_date` input (date) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (number) |
-| `p_end_date` | IN | Supplied `p_end_date` input (date) |
-| `p_offer_amount` | IN | Supplied `p_offer_amount` input (number) |
-| `p_ovd_main_amount` | IN | Supplied `p_ovd_main_amount` input (number) |
-| `p_int_ratio` | IN | Supplied `p_int_ratio` input (number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_annuity_amount` | IN | Supplied `p_annuity_amount` input (number) |
-| `p_max_annuity_amount` | IN | Supplied `p_max_annuity_amount` input (number) |
-| `p_min_main_pay_amount` | IN | Supplied `p_min_main_pay_amount` input (number) |
-| `p_remain_int_amount` | IN | Supplied `p_remain_int_amount` input (number) |
-| `p_main_grace_period` | IN | Supplied `p_main_grace_period` input (varchar2) |
-| `p_int_grace_period` | IN | Supplied `p_int_grace_period` input (varchar2) |
-| `p_main_pymt_period` | IN | Supplied `p_main_pymt_period` input (number) |
-| `p_int_pymt_period` | IN | Supplied `p_int_pymt_period` input (number) |
-| `p_product_code` | IN | Supplied `p_product_code` input (number) |
-| `p_same_annuity` | IN | Supplied `p_same_annuity` input (varchar2) |
-| `p_calc_int_in_grace` | IN | Supplied `p_calc_int_in_grace` input (varchar2) |
-| `p_return_type` | IN | Supplied `p_return_type` input (varchar2) |
-| `p_rest_main_pay_amount` | IN | Supplied `p_rest_main_pay_amount` input (number) |
-| `p_rest_main_pay_months` | IN | Supplied `p_rest_main_pay_months` input (number) |
-| `p_loan_flow_rate_tab` | IN | Supplied `p_loan_flow_rate_tab` input (LOAN_FLOW_RATE_TAB) |
-| `p_loan_stop_rate_tab` | IN | Supplied `p_loan_stop_rate_tab` input (LOAN_STOP_RATE_TAB) |
-| `p_special_dates` | IN | Supplied `p_special_dates` input (loan_special_dates_tab) |
+| `p_begin_date` | IN | Accrual start and required first flow-segment boundary |
+| `p_last_int_Calc_Date` | IN | Adds a stop interval through this date + 1 when on/after start; not logged by the active INSERT |
+| `p_main_pymt_date` | IN | First principal-payment date; required |
+| `p_int_pymt_date` | IN | First interest-payment date; required |
+| `p_pymt_day` | IN | Preferred day; working value defaults to principal start day |
+| `p_end_date` | IN | Maturity; product 50001 truncates the working date to month start |
+| `p_offer_amount` | IN | Principal amount sent to calculation engine |
+| `p_ovd_main_amount` | IN | Overdue principal passed to engine |
+| `p_int_ratio` | IN | Scalar rate; working NULL default zero |
+| `p_int_calc_type` | IN | Supported day-count convention, uppercased |
+| `p_annuity_amount` | IN | Explicit annuity retained only if positive |
+| `p_max_annuity_amount` | IN | Maximum annuity retained only if positive |
+| `p_min_main_pay_amount` | IN | Minimum principal payment for standard engine |
+| `p_remain_int_amount` | IN | Initial accrued interest, NULL becomes zero |
+| `p_main_grace_period` | IN | Principal grace pattern subject to schedule configuration |
+| `p_int_grace_period` | IN | Interest grace pattern subject to schedule configuration |
+| `p_main_pymt_period` | IN | Scalar principal periodicity subject to schedule overrides |
+| `p_int_pymt_period` | IN | Scalar interest periodicity subject to schedule overrides |
+| `p_product_code` | IN | Product controls mortgage mode and working-day rule |
+| `p_same_annuity` | IN | N or NULL enables engine own-annuity mode; other values disable it |
+| `p_calc_int_in_grace` | IN | Interest calculation-in-grace flag forwarded to engine |
+| `p_return_type` | IN | NO_ZERO filters empty nongrace rows; other non-NULL values retain all |
+| `p_rest_main_pay_amount` | IN | Fixed principal amount forwarded to annuity engine; not logged |
+| `p_rest_main_pay_months` | IN | Number of initial fixed-principal periods forwarded to annuity engine; not logged |
+| `p_loan_flow_rate_tab` | IN | Optional ordered flow-rate records; normalized, split amounts discarded |
+| `p_loan_stop_rate_tab` | IN | Optional stop intervals; may receive an additional already-calculated interval |
+| `p_special_dates` | IN | Special payment dates forwarded to engines; not logged |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** ODEME_PLAN_TMP, CREATE_SCHEDULE_PARAMETRS, LOAN_SCHEDULE_TYPES, PKRD_TURKOD_PR, GNI_MESSAGE, APEX_050000.WWV_FLOW_COLLECTION, SET_DATA_FROM, DBMS_UTILITY; [get_annuity_schedule](#get-annuity-schedule), [get_standart_schedule](#get-standart-schedule), [get_schedule_from_memo](#get-schedule-from-memo), [get_Plan_Month_Count](#get-plan-month-count). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** Explicit date, convention, schedule configuration, rate-boundary and periodicity errors invoke R. Outer handler logs error/backtrace autonomously and re-raises. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2628,8 +2742,73 @@ procedure create_schedule(p_schedule_no          number,
 
 **Description**
 
-Updates repayment-plan records associated with the specified loan document. It initializes the relevant loan context and applies the schedule changes required by the current contract configuration, including checks for tranche-related handling. The procedure modifies payment-plan state and should be reviewed alongside the loan's active schedule setup.
+Regenerates repayment plans for eligible blocked online-credit contracts, adjusts loan/facility maturity and marks the blocking record as schedule-updated. The public argument is named P_DOC_NO but the active selection compares it to CONTRACT_NUMBER, not the loan document number.
 
+##### 1. Select eligible online-credit records
+
+Capture GLBL.GETSYSDATE as business date B. Iterate IBS.ONLINE_CRD_BLOCK records with STATE = 1, BLOCK_TYPE = 2, NVL(IS_UPD_SCHEDULE,'N') = N and CONTRACT_NUMBER = NVL(P_DOC_NO,CONTRACT_NUMBER). An explicitly NULL input permits all otherwise qualifying non-NULL contract numbers. There is no explicit date filter on the block record.
+
+For each candidate, select SENED_NO and KREDIT_KHAT from GAIA.KRD_TEKLIF_DETAY by MUKAVELE_NO = block CONTRACT_NUMBER. The scalar lookup must return exactly one row. Only KREDIT_KHAT = KR enters the update branch; other credit-line types are skipped and remain unmarked by this method.
+
+##### 2. Initialize fresh context and capture reversal snapshot
+
+Allocate a transaction FID through GAIA.TRN_BROKER.GET_ID. Call INIT_GLOBAL_VARIABLES(document,TRUE) to load current loan, offer, facility and schedule header. Populate a local CREATE_SCHEDULE_PARAMETRS record with schedule number, first payment dates, preferred day, maturity, interest rate/convention, payment periods, product, same-annuity and grace-calculation flags and original offer amount.
+
+Call CLEAR_ADDTIONAL_DATA, TABLE_LOG_OPERATION with LOAN_PAYMENT_PLAN and LOGGING, then FINALIZE_ADDTIONAL_PROCESS with the loan document and offer ID. This captures the current payment plan in the history workspace before deletion. The local record does not assign DOC_NO, TX_FID, maximum/explicit annuity, remaining interest or grace patterns; the rate/stop collections are also not initialized by the active path. The routine forwards these unassigned values instead of copying all original schedule settings.
+
+##### 3. Regenerate schedule starting after the business date
+
+Delete all rows from ODEME_PLAN_TMP (no document predicate). Call GAIA.LOAN_API.CREATE_SCHEDULE with the following active dates:
+
+| Input | Value |
+|---|---|
+| Begin date | B + 1 |
+| Principal first payment date | ADD_MONTHS_FOR_LOAN(B + 1,1) |
+| Interest first payment date | Same as principal date |
+| Payment day | Day-of-month of B + 1 |
+| Maturity candidate | ADD_MONTHS_FOR_LOAN(B + 1,G_KTD.VADE) |
+| Last interest calculation date | B |
+
+If TO_CHAR(maturity candidate,'DY') equals SAT, add one day before passing the candidate to IBS.API_CALENDAR.GET_WORK_DAY; otherwise pass it unchanged. The weekday comparison does not supply NLS_DATE_LANGUAGE, so interpretation depends on the session's date language. The maturity adjustment helper's actual calendar rule is external.
+
+The generator uses the original TEKLIF_TUTAR, not a refreshed accounting balance. It receives NULL local DOC_NO and TX_FID values (not the allocated transaction/document); explicitly passing NULL bypasses the generator's omitted-argument default XXX. All temporary rows are subsequently read regardless of their document value. The local L_FIRST_PYMT_DATE is calculated before the cursor but the generator recomputes the first date directly.
+
+For example, if B is 9 December 2026 and term is 12 months, accrual starts 10 December and the first unadjusted payment date is 10 January 2027. Maturity is calculated from 10 December 2026 plus the configured term, with the stated calendar adjustment. Actual generated dates also depend on CREATE_SCHEDULE and its configuration.
+
+##### 4. Reject tranche-based contracts and replace repayment plan
+
+After generating the temporary schedule, reject G_KTD.WITH_TRANCHE_INFO_YN = Y through R. The rejection occurs after the snapshot and temporary-schedule preparation, not before them.
+
+Delete all existing LOAN_PAYMENT_PLAN and LOAN_TEMPORARY_PAYMENT_PLAN rows for the actual document. Insert two rows per ODEME_PLAN_TMP row into LOAN_TEMPORARY_PAYMENT_PLAN using UNION ALL:
+
+| Field | Principal row | Interest row |
+|---|---|---|
+| DOC_NO | Actual loan document | Actual loan document |
+| PLAN_DATE | ANAPARA_ODE_TAR | ANAPARA_ODE_TAR |
+| ACC_TYPE | MAIN mapped to current loan status | INT mapped to current loan status |
+| PAYMENT_AMOUNT | ANAPARA_T_TUTAR | FAIZ_T_TUTAR |
+| PAID_AMOUNT | 0 | 0 |
+| IS_CLOSED | N | N |
+| REMAIN_AMOUNT | ANAPARA_KALAN_TUTAR | ANAPARA_KALAN_TUTAR |
+| IS_GRACE_PAYMENT | Principal grace flag | Interest grace flag |
+
+No amount filter is applied in this UNION ALL. Thus a generated installment with principal 100 and interest 0 creates both a 100 principal row and a zero interest row, assuming both status mappings exist. All existing paid amounts and closure flags in the replaced plan are discarded by this regeneration. Copy the document's temporary-plan records into LOAN_PAYMENT_PLAN, also copying paid, overdue/transit dates and schedule-update type from the temporary records. Those fields were not explicitly set by the preceding INSERT; their values depend on target defaults or triggers.
+
+##### 5. Update dates, register history and validate
+
+Recompute maturity through the same calendar expression. Update KRD_TEKLIF_DETAY.LAST_INT_CALC_DATE and LAST_CALC_ACCESS_DATE to B, and BITME_TAR to the recalculated maturity. Update KRD_TESIS.VADE_TAR to the same maturity. There is no direct UPDATE of KRD_ODEME_PLAN's maturity/first-payment fields in this procedure.
+
+Register the allocated FID as EOD using caller 2204, procedure MB block and branch 801. Create I-mode loan history for UPD_SCHEDULE with the actual document, business date, allocated FID and NULL additional-info parameter. The previously finalized JSON workspace supplies the logged payment-plan snapshot reference. Contract/facility date updates are direct DML, not registered via ADD_COLUMN_UPDATE here; the snapshot alone does not establish reversal of those date changes.
+
+Call GET_PLAN_ERROR(document,B+1) into a VARCHAR2(100) variable. Non-NULL text invokes GAIA.R; a larger diagnostic can fail during assignment. Unlike DO_PLAN_CONTROL, this direct call does not perform its exemption-table check. Only after that validation reaches normal completion, set IS_UPD_SCHEDULE = Y on IBS.ONLINE_CRD_BLOCK rows with the selected CONTRACT_NUMBER. This UPDATE does not repeat the state, block-type or previous flag predicates and can update multiple rows.
+
+##### 6. Transaction boundary and failure handling
+
+The procedure directly deletes/inserts plans, updates maturity and calculation dates and changes external block flags. It has no explicit COMMIT or ROLLBACK. The outer WHEN OTHERS invokes R with the Update payment plan block prefix, SQLERRM and backtrace. There is no per-candidate catch-and-continue block; an exception reaching the outer handler exits normal cursor processing. The generator's autonomous request log may be committed independently of these plan changes.
+
+The supplied source establishes this orchestration, not eligibility beyond the stated filters or successful cross-schema execution. In particular, a runtime test should verify the expected online-block contract selector, the intended full-principal regeneration, temporary-table isolation, history reversal and the final status/plan controls. No production test or PL/SQL change is implied.
+
+**Source reference:** Body lines 12376–12586 (through package end).
 
 **Signature**
 
@@ -2642,11 +2821,11 @@ PROCEDURE UPDATE_PAYMENT_PLAN(
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `P_DOC_NO` | IN | Loan document identifier |
+| `P_DOC_NO` | IN | Despite its name, optional contract-number selector compared to IBS.ONLINE_CRD_BLOCK.CONTRACT_NUMBER; NULL permits all otherwise eligible records |
 
-**Dependencies:** `API_CALENDAR`, `TRN_BROKER`, `GAIA` · [Dependency register](dependencies.md).
+**Dependencies:** IBS.ONLINE_CRD_BLOCK, IBS.API_CALENDAR, GAIA.KRD_TEKLIF_DETAY, KRD_TESIS, ODEME_PLAN_TMP, LOAN_TEMPORARY_PAYMENT_PLAN, LOAN_PAYMENT_PLAN, TRN_BROKER, DBMS_UTILITY; [init_global_variables](#init-global-variables), [create_schedule](#create-schedule), [table_log_operation](#table-log-operation), [get_acc_type_by_status](#get-acc-type-by-status), [create_loan_history](#create-loan-history), [get_plan_error](#get-plan-error). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Contract lookup, tranche rejection, schedule generation, mapping, DML or validation failures reach the outer R handler with backtrace; no explicit rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -5592,8 +5771,75 @@ procedure do_create_tranche(p_contract_no    varchar2,
 
 **Description**
 
-Processes overdraft creation or closure for selected customers and branch ranges. It retrieves the relevant customer, loan and card/account information within the supplied scope and performs the requested `CREATE_OVERDRAFT` or `CLOSE_LOAN` action. The procedure may create or update overdraft-related records and linked accounts as part of the selected operation.
+Processes card-linked overdraft accounts for selected customers and branches. Both supported modes reconcile existing overdrafts and restore old card-account identifiers after closure; CREATE_OVERDRAFT additionally creates new one-month overdraft contracts, transfers balances and relinks card records.
 
+##### 1. Mode and processing scope
+
+Use GLBL.GETSYSDATE as the business date; NULL branch bounds default to 1 and 999999. Resolve transaction caller CREATE_OVERDRAFT during declaration-time initialization even for CLOSE_LOAN. A non-NULL operation code outside CREATE_OVERDRAFT and CLOSE_LOAN invokes R. NULL does not enter either processing block.
+
+| Mode | Existing overdraft reconciliation | New overdraft creation |
+|---|---|---|
+| CREATE_OVERDRAFT | Yes | Yes |
+| CLOSE_LOAN | Yes | No |
+
+The name CLOSE_LOAN does not imply that this procedure itself settles and closes every active overdraft: its first block acts on existing account status and balances.
+
+##### 2. Select existing linked overdrafts
+
+Join KRD_TEKLIF_DETAY to CARDS_ALL by customer and current loan account number, then CS_ACCOUNT by that customer and loan subaccount. Require KREDIT_KHAT = OV, card IS_DCS in (D,S), non-NULL ACCOUNT_SUB_25, optional customer match and contract branch within bounds. Three hardcoded original-account prefix exclusions are present in both selection paths. They are treated here as source-defined exclusions; their bank-specific meaning is not established.
+
+Calculate signed balance B = NVL(DEBIT,0) + NVL(DAILY_DEBIT,0) - NVL(CREDIT,0) - NVL(DAILY_CREDIT,0). There is no contract KDATE filter in this cursor.
+
+##### 3. Restore identifiers after closed overdraft
+
+If the current overdraft account has a non-NULL closure date and B = 0, request reopening of the previous ACCOUNT_SUB_25 through GLBL_HESAP.HESAPNO_AC. The returned PRESULT is not explicitly checked. Move original account and IBAN values from the existing account into its COMPASSACCOUNT/COMPASSIBAN fields, clear ORJ_ACCOUNT and ORJ_IBAN and set CLOSED_TYPE = OVERDRAFT. That UPDATE matches customer and original account identifier, not explicitly the loan document or subaccount.
+
+Restore the selected original account/IBAN onto the customer's old subaccount and clear its CLOSED_TYPE. Clear CARDS_ALL.LOAN_ACCOUNT_NO for the customer and old subaccount, then COMMIT. Account/IBAN updates for all related loan accounts are commented out and are not active in this restoration branch.
+
+If instead the overdraft account is open and its TEKLIF_TUTAR is below B, update only KRD_TEKLIF_DETAY.TEKLIF_TUTAR to B. The formerly paired payment-plan update is commented out. Call DO_PLAN_CONTROL for every selected existing overdraft regardless of which branch ran. Restoration commits before that control; the offer-increase path has no explicit commit at that point.
+
+##### 4. Select accounts needing a new overdraft (CREATE_OVERDRAFT only)
+
+Join CARDS_ALL to the old ACCOUNT_SUB_25 record in CS_ACCOUNT; left join KRD_TEKLIF_DETAY by customer and old subaccount. Require optional customer match, account branch within range, IS_DCS D/S, the source-defined account-prefix restrictions, no joined SENED_NO, and B != 0. The active predicate does not require a positive debit balance; either nonzero sign can qualify. The card close-date filter is commented out. A hardcoded customer exclusion and a matching EOD_PROGRAMS_EXCEPTION record with OPER_TABLE = CO also exclude candidates. The exclusion's customer identifier is not reproduced here.
+
+Select product 50039 when CS_ACCOUNT.CREATED_BY is 9001 or 98; otherwise use 50040. Pass ABS(B) as the new contract amount.
+
+##### 5. Private contract creation workflow
+
+Call CREATE_OVERDRAFT_LOANS with product, branch, customer, currency, old subaccount, payment account and business date. The private helper:
+
+1. Allocates a transaction FID and obtains an offer ID using GET_OFFER_ID (its counter allocation is autonomous). Creates the KRD2201 offer header and document identifier offer ID + S01.
+2. Sets maturity to ADD_MONTHS(begin date,1); requires the configured product to have KREDIT_TIP = OV and reads schedule-update/payment-order settings.
+3. Generates the contract number with GET_NEW_OV_CONT_NO using the old subaccount.
+4. Inserts KRD2201_1X, KRD2201_1 and KRD2201_1Y information with state I, loan status NORM, rate and delay rate zero, KHAT_TIP 2, automatic-payment flag E, term one month and configured AUTO_PAYMENT_TYPE/PYM_ORDER_TYPE. The extended interest-convention expression NVL('30/360', configured value) always selects the non-NULL literal.
+5. Creates the KRD2201 schedule header with schedule number 7, both first payment dates at maturity, one-month periods, zero interest and 30/360 convention. Calls CREATE_SCHEDULE and copies the document's temporary rows into KRD2201_4, in date order, with sequential payment numbers.
+6. Calls KRD2201_0_API.JUSTDOIT for VALIDATE and then normal execution. The explicit STARTTX call is commented out. Looks up exactly one MAIN account for the new document and returns its subaccount, the document and the original creation transaction FID.
+
+The helper wraps failures in an application error -20001 with customer and SQLERRM/backtrace. Its delegated KRD2201 service determines actual contract/account persistence. The helper contains no explicit commit except autonomous behavior of called routines.
+
+##### 6. Transfer existing balance and record history
+
+For each new contract, reset the journal collection and build one entry for ABS(B): debit the newly created MAIN subaccount and credit the original ACCOUNT_SUB_25, both in the card branch/customer. Pass NULL explicit local amounts and segment overrides; description is EOD zamani OV-in yaradilmasi. Use DO_JOURNAL_ENTRY with POST and EOD flag Y and a separate transaction FID from the contract creation FID.
+
+Update the matching OV contract's KR_STATUS to B, returning SENED_NO. Create I-mode history for CREATE_OVERDRAFT with EOD_SOD = E and CALLER_TX_FID equal to the private helper's creation transaction. This association enables later linked-operation handling. No plan-amount redistribution occurs directly in this public journal branch.
+
+Illustration: a selected old account with signed balance +150 or -150 is passed to contract creation with offer 150 and the journal request debits the new account by 150 and credits the old account by 150. This describes the literal ABS-based direction, not proof of suitability of a negative-balance candidate.
+
+##### 7. Card balance comparison and original-account migration
+
+If a contract exists for the returned document, query IBS.API_VISTA.P2P_TRANS_VALUE using the card RBS number. If that result >= the original signed B, append T to PRODUCT_SYMBOL and insert customer, new account, old balance and returned card balance into TEMP_CARD_BALANCE. The comparison uses the signed original balance, not ABS(B).
+
+Request closure of the old subaccount through GLBL_HESAP.HESAPNO_KAPA (returned result not explicitly checked). Save its original account and IBAN in COMPASS fields, clear the original identifiers and set CLOSED_TYPE = OVERDRAFT. Assign the old original account/IBAN to the new loan account. For other accounts linked to the same new loan with NULL ORJ_ACCOUNT, assign identifiers using the source's substring concatenation: existing account prefix of 7 characters plus original suffix beginning at character 8 (length 15), and existing IBAN prefix of 8 plus original suffix beginning at character 9 (length 22), then TRIM.
+
+Update CARDS_ALL.LOAN_ACCOUNT_NO for that customer and old subaccount to the new loan subaccount. COMMIT after completing these steps. The actual identifier uniqueness, external card balance semantics and account-service effects are not established by this source alone.
+
+##### 8. Transaction scope and failure handling
+
+The two candidate loops have separate per-row WHEN OTHERS handlers invoking R with document or customer context. There is no explicit ROLLBACK or batch-error table handling in this wrapper. Existing-account restoration and completed new-account migration commit per selected record, while other paths do not have an unconditional end-of-loop commit. The helper's autonomous offer/log allocations may survive caller rollback. If an error propagates, earlier committed records remain committed.
+
+This method coordinates card links, contracts, account identities and accounting; it does not establish that any external service succeeded merely because its returned status was not inspected. No production execution is claimed.
+
+**Source reference:** Body lines 11963–12279; private CREATE_OVERDRAFT_LOANS immediately preceding it (approximately lines 11640–11962).
 
 **Signature**
 
@@ -5608,14 +5854,14 @@ procedure create_overdrafts(p_customer in number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_customer` | IN | Supplied `p_customer` input (number) |
-| `p_min_id` | IN | Supplied `p_min_id` input (number) |
-| `p_max_id` | IN | Supplied `p_max_id` input (number) |
-| `p_oper_type` | IN | Operation type selector |
+| `p_customer` | IN | Optional exact customer filter |
+| `p_min_id` | IN | Inclusive lower branch bound; NULL becomes 1 |
+| `p_max_id` | IN | Inclusive upper branch bound; NULL becomes 999999 |
+| `p_oper_type` | IN | CREATE_OVERDRAFT runs reconciliation plus creation; CLOSE_LOAN runs reconciliation only |
 
-**Dependencies:** `GLBL_HESAP`, `API_VISTA` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, CARDS_ALL, CS_ACCOUNT, EOD_PROGRAMS_EXCEPTION, TEMP_CARD_BALANCE, PKRD_TURKOD_PR, GLBL_HESAP, IBS.API_VISTA, TRN_BROKER, OAPI_CUSTOMER, APEX_KRD2201 APIs and KRD2201_0_API; [get_offer_id](#get-offer-id), [get_new_ov_cont_no](#get-new-ov-cont-no), [create_schedule](#create-schedule), [do_journal_entry](#do-journal-entry), [create_loan_history](#create-loan-history), [do_plan_control](#do-plan-control). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid non-NULL mode invokes R; per-candidate errors invoke R with context; private contract helper wraps errors as -20001. No explicit rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-limits-tranches-and-overdrafts)
 
@@ -5630,8 +5876,25 @@ procedure create_overdrafts(p_customer in number default null,
 
 **Description**
 
-Obtains a new overdraft contract identifier for the specified branch, customer and account. It verifies matching customer and account information in the banking account and loan records before constructing or retrieving the identifier. Missing or inconsistent customer/account information is reported as an application error.
+Constructs an overdraft contract number using a substring of the customer's original account identifier, the number of existing matching contract numbers and the supplied branch number. It does not reserve or persist the returned identifier.
 
+##### 1. Extract the account-derived prefix
+
+SELECT SUBSTR(CS_ACCOUNT.ORJ_ACCOUNT,8,11) INTO a VARCHAR2(50) variable using ACCOUNT_NO = P_CUST_NO and ACCOUNT_SUB = P_ACC. P_BRANCH_NO is not part of this lookup. Exactly one row must match. NO_DATA_FOUND invokes R with the customer-account-not-found message; other lookup errors invoke R with a customer-data error.
+
+##### 2. Count existing identifiers
+
+SELECT COUNT(*) + 1 from KRD_TEKLIF_DETAY where SUBSTR(MUKAVELE_NO,1,11) LIKE extracted prefix || '%'. No customer, branch, loan status, product or closure filter applies. The suffix uses the row count, not the maximum existing suffix. If the extracted prefix is NULL, Oracle concatenation can produce the pattern %, broadening the count to non-NULL matching contract numbers.
+
+##### 3. Format the result
+
+Return prefix || '_0' || count || '_' || P_BRANCH_NO. For illustration, if the extracted prefix is 12345678901, two records match and the branch is 801, the result is 12345678901_03_801. The literal 0 is always added; there is no LPAD to a fixed sequence width, so count 10 produces the segment 010.
+
+##### 4. Concurrency and effects
+
+No direct DML, locking, reservation, COMMIT or ROLLBACK occurs. Two concurrent callers can derive the same count, and deleted or nonconsecutive suffixes can cause reuse. Uniqueness depends on surrounding constraints and contract creation. The result is returned in a VARCHAR2(50) local buffer. This contrasts with [get_offer_id](#get-offer-id), which updates a persisted counter.
+
+**Source reference:** Body lines 12281–12312.
 
 **Signature**
 
@@ -5645,15 +5908,15 @@ function get_new_ov_cont_no(p_branch_no in number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_no` | IN | Branch identifier |
-| `p_cust_no` | IN | Supplied `p_cust_no` input (number) |
-| `p_acc` | IN | Supplied `p_acc` input (number) |
+| `p_branch_no` | IN | Branch number appended to the identifier; not an account lookup filter |
+| `p_cust_no` | IN | Customer/account number matched against CS_ACCOUNT.ACCOUNT_NO |
+| `p_acc` | IN | Original account subnumber used to extract the account identifier prefix |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 constructed contract identifier; no reservation or uniqueness guarantee.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, KRD_TEKLIF_DETAY; [create_overdrafts](#create-overdrafts). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing account invokes R; other account lookup failures invoke R with a customer-data error. Count/formatting errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-limits-tranches-and-overdrafts)
 
