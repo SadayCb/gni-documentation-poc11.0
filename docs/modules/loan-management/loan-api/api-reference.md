@@ -251,9 +251,33 @@ procedure do_delete_operation(p_tx_fid       number,
 
 **Description**
 
-Validates the repayment schedule of the specified loan for the requested processing date. Before running plan validation, the procedure checks `LOAN_EOD_CONTROL_EXP` for an exception matching the loan document number. If a matching exception exists, it exits without evaluating the plan.
+Acts as a single-loan validation gate. It delegates the detailed repayment-plan checks to GET_PLAN_ERROR and reports a nonempty diagnostic through the application's R error helper.
 
-For loans not excluded from control, it calls `get_plan_error` to evaluate the repayment schedule as of the selected date. A nonempty error result is raised as an application error; otherwise the procedure finishes without updating the plan. This is a validation gate, not a schedule-generation routine.
+##### 1. Control exemption
+
+Count LOAN_EOD_CONTROL_EXP rows whose DOC_NO equals P_DOCUMENT_NO. If at least one row exists, return immediately without calling GET_PLAN_ERROR. No date, operation type or validity-period predicate is applied to this exemption lookup. Multiple exemption records have the same effect as one.
+
+##### 2. Evaluate the repayment plan
+
+For a nonexempt document, call GET_PLAN_ERROR(P_DOCUMENT_NO, P_DATE). The returned diagnostic is assigned to a local VARCHAR2(4000) variable. If the diagnostic is non-NULL, pass the complete value to R. Otherwise the procedure returns normally.
+
+The delegated function performs the account-balance, schedule and interest consistency checks described in [get_plan_error](#get-plan-error). Its own exclusions and tranche delegation remain applicable. The wrapper does not interpret individual diagnostic codes or automatically repair inconsistencies. A diagnostic exceeding the local variable's capacity can fail during assignment.
+
+##### 3. Illustrative outcomes
+
+| Exemption exists? | GET_PLAN_ERROR result | Wrapper action |
+|---|---|---|
+| Yes | Not evaluated | Return |
+| No | NULL | Return |
+| No | E-004 diagnostic, for example | Invoke R with the diagnostic |
+
+A normal return means that this control path did not report an error; it does not establish that an exempt loan was validated.
+
+##### 4. Transaction effects
+
+No direct DML, COMMIT, ROLLBACK or local exception handler occurs. Errors from the delegated function, diagnostic assignment and R may propagate. The caller determines whether to roll back or otherwise handle a failed control.
+
+**Source reference:** supplied LOAN_API Body, lines 5242–5259; Specification, lines 359–360.
 
 **Signature**
 
@@ -266,12 +290,12 @@ procedure do_plan_control(p_document_no in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_document_no` | IN | Supplied `p_document_no` input (varchar2) |
-| `p_date` | IN | Effective/processing date |
+| `p_document_no` | IN | Loan document used for exemption lookup and plan validation |
+| `p_date` | IN | Reference date forwarded unchanged to GET_PLAN_ERROR; defaults to logical business date |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_EOD_CONTROL_EXP; [get_plan_error](#get-plan-error). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Non-NULL plan diagnostic invokes R; delegated or assignment errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -284,8 +308,44 @@ procedure do_plan_control(p_document_no in varchar2,
 
 **Description**
 
-Initiates the broader loan-control process for an operation type and processing date. It uses the loan control records and loan details available for that processing context, while delegating supporting orchestration to banking utilities. The operation type can be omitted, allowing the procedure to apply the processing scope established by its implementation.
+Orchestrates a portfolio-level loan validation task, examines its persisted error results and additionally checks consistency between overdraft-account closure and loan-contract closure. This two-parameter overload is the coordinator rather than the ROWID-range worker.
 
+##### 1. Initialize the control run
+
+Obtain a transaction FID through TRN_BROKER.GET_ID during local initialization. The local FID is not subsequently referenced in this method. Delete all rows from LOAN_EOD_CONTROL without filtering by date, operation, document or FID. The result table is therefore cleared at the start of every coordinator invocation.
+
+##### 2. Dispatch the configured task
+
+Call GNI_UTILITY.RUN_TASK with the following arguments:
+
+| Argument | Value |
+|---|---|
+| P_TASK_CODE | LOAN_CONTROL |
+| P_TASK_TYPE | X |
+| P_VALUE | P_OPER_TYPE |
+| P_VALUE_D | P_DATE |
+
+The worker overload [do_loan_control (ROWID range)](#do-loan-control-2) provides the matching bounded validation logic in this package. The exact utility configuration, worker dispatch, parallelism, wait behavior and transaction boundaries are not established by the supplied LOAN_API body.
+
+##### 3. Evaluate collected diagnostics
+
+Count all rows in LOAN_EOD_CONTROL after RUN_TASK returns. If the count is greater than zero, invoke R with a message identifying the requested operation and directing the operator to LOAN_EOD_CONTROL for details. The coordinator does not concatenate individual diagnostics, revalidate failed documents or correct payment plans.
+
+Because the table is cleared and counted without run-specific predicates, overlapping runs require attention to the actual table/session isolation and task configuration. Their behavior cannot be established without the table definition and utility implementation.
+
+##### 4. Additional overdraft closure control
+
+The subsequent cursor joins KRD_TEKLIF_DETAY to CS_ACCOUNT by SENED_NO = LOAN_DOC_NO. A record is selected when ACC_TYPE = MAIN, KREDIT_KHAT = OV, ACC_CLOSED_DATE is non-NULL and the loan KDATE is NULL. For each match, invoke R with the document number and the inconsistent closure state.
+
+This check has no operation, processing-date, product or exemption filter. It runs if execution reaches that point, including when the previous diagnostic count is zero.
+
+Example: an OV contract with a closed MAIN account but a NULL contract KDATE meets the error condition even if the earlier plan-validation task reports no diagnostics.
+
+##### 5. Transaction boundary
+
+The coordinator has no explicit COMMIT, ROLLBACK or local exception handler. Its initial DELETE is direct DML; any further transaction effects belong to the task utility, error helper and caller. The method does not return a diagnostic collection or a transaction FID.
+
+**Source reference:** supplied LOAN_API Body, lines 5261–5301; Specification, lines 362–363.
 
 **Signature**
 
@@ -298,12 +358,12 @@ procedure do_loan_control(p_oper_type varchar2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation type selector |
-| `p_date` | IN | Effective/processing date |
+| `p_oper_type` | IN | Optional operation filter passed to the configured LOAN_CONTROL task |
+| `p_date` | IN | Plan-validation reference date passed to the task as P_VALUE_D |
 
-**Dependencies:** `GNI_UTILITY` · [Dependency register](dependencies.md).
+**Dependencies:** TRN_BROKER.GET_ID, GNI_UTILITY.RUN_TASK, LOAN_EOD_CONTROL, KRD_TEKLIF_DETAY, CS_ACCOUNT; [ROWID-range overload](#do-loan-control-2). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Nonempty control result table or inconsistent OV MAIN-account closure invokes R; utility and SQL errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -316,8 +376,47 @@ procedure do_loan_control(p_oper_type varchar2 default null,
 
 **Description**
 
-Processes a selected range of loan-control records using the supplied row ID boundaries, operation type and processing date. The procedure reads loan details, control exceptions and operation history, and writes the results to `LOAN_EOD_CONTROL`. This overload is designed for bounded or parallel control execution and contains explicit transaction commits.
+Performs loan-plan validation within an inclusive physical ROWID interval and persists nonempty diagnostics in LOAN_EOD_CONTROL. The two extra ROWID arguments distinguish this worker overload from the task coordinator.
 
+##### 1. Establish processing context
+
+Capture GLBL.GETSYSDATE in L_DATE during local initialization. If GLBL_FWK.GET_USER_NAME returns NULL, call GLBL.SETUN('EOD'). No explicit restoration of the prior user context appears in the method.
+
+##### 2. Common candidate selection
+
+Both cursor branches read KRD_TEKLIF_DETAY with these predicates:
+
+- KDATE IS NULL.
+- URUN_KOD NOT IN (50001).
+- No matching DOC_NO in LOAN_EOD_CONTROL_EXP.
+- ROWID BETWEEN P_MIN_ROWID AND P_MAX_ROWID, inclusive.
+
+A NULL product code does not pass NOT IN; NULL range bounds do not act as unrestricted bounds. There is no ORDER BY, branch filter, or direct account-balance test. Both ROWID bounds are required by the public signature.
+
+##### 3. Operation-specific scope
+
+| P_OPER_TYPE | Additional eligibility |
+|---|---|
+| NULL | No operation-history requirement |
+| Non-NULL | At least one LOAN_OPERATION_HISTORY row for the document with OPER_TYPE equal to the supplied code and TRN_DATE equal to L_DATE |
+
+The history predicate uses the current logical business date captured in L_DATE, not P_DATE. It does not filter history TRN_TYPE, so deleted history rows are not explicitly excluded. P_DATE is used independently as the reference date passed to GET_PLAN_ERROR.
+
+For example, if the logical business date is 9 December and P_DATE is 8 December, operation-specific selection searches history dated 9 December while plan validation receives 8 December.
+
+##### 4. Diagnostic persistence and transaction behavior
+
+For each candidate, reset L_ERR and call GET_PLAN_ERROR with the document and P_DATE. When the returned text is non-NULL, INSERT (DOC_NO, ERR_TEXT) into LOAN_EOD_CONTROL and COMMIT immediately. When the result is NULL, neither INSERT nor COMMIT executes for that candidate.
+
+A worker processing three documents with diagnostics on the first and third writes two rows and executes two explicit commits. No error row is written for a successful validation.
+
+The worker does not clear the result table, tag rows with a run ID, deduplicate earlier results or explicitly restrict the commits to an autonomous transaction. A COMMIT also commits other pending changes in the same transaction. There is no local exception handler; a failure on a later document can leave earlier diagnostics committed. The coordinator or task framework is responsible for the surrounding execution strategy.
+
+##### 5. Relationship to other controls
+
+This method stores diagnostic text rather than invoking R merely because GET_PLAN_ERROR returns non-NULL. In contrast, [do_plan_control](#do-plan-control) invokes R for a nonempty single-loan diagnostic, and the [coordinator](#do-loan-control-1) reports a nonempty result table after its task call.
+
+**Source reference:** supplied LOAN_API Body, lines 5303–5359; Specification, lines 365–368.
 
 **Signature**
 
@@ -332,14 +431,14 @@ procedure do_loan_control(p_oper_type varchar2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation type selector |
-| `p_date` | IN | Effective/processing date |
-| `p_min_rowid` | IN | Supplied `p_min_rowid` input (rowid) |
-| `p_max_rowid` | IN | Supplied `p_max_rowid` input (rowid) |
+| `p_oper_type` | IN | Optional operation code; non-NULL requires matching history on the current logical date |
+| `p_date` | IN | Reference date forwarded to GET_PLAN_ERROR; does not change the history-selection date |
+| `p_min_rowid` | IN | Inclusive lower ROWID boundary in KRD_TEKLIF_DETAY |
+| `p_max_rowid` | IN | Inclusive upper ROWID boundary in KRD_TEKLIF_DETAY |
 
-**Dependencies:** `GLBL` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL, GLBL_FWK, KRD_TEKLIF_DETAY, LOAN_EOD_CONTROL_EXP, LOAN_OPERATION_HISTORY, LOAN_EOD_CONTROL; [get_plan_error](#get-plan-error). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit local R call for returned diagnostics; query, validation and INSERT/COMMIT failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -352,8 +451,54 @@ procedure do_loan_control(p_oper_type varchar2 default null,
 
 **Description**
 
-Evaluates the loan status for the account identified by branch, customer and loan account number. The procedure uses loan portfolio information to determine the relevant loan record and performs status-control processing, including related messages when applicable. Its scope is limited to the specified account rather than the entire loan portfolio.
+Validates consistency between a loan's status and the account-balance categories exposed by LOAN_PORTFOLIO_LITE. It reports status violations rather than changing a status or transferring balances.
 
+##### 1. Candidate portfolio selection
+
+Require ACC_CLOSED_DATE IS NULL, PRODUCT_CODE NOT IN (50001), and matching branch, customer and main account using column = COALESCE(input, column). The three input values are therefore optional filters in practice, although they have no declared default. Passing NULL for all three can select the broader eligible portfolio rather than a single loan.
+
+The combined absolute total of the ordinary and NPL components must be nonzero. The source uses ABS on each amount separately and then adds the terms, without NVL. A NULL component can make the total NULL and prevent selection.
+
+##### 2. Balance categories
+
+| Derived amount | Components |
+|---|---|
+| LOAN_BALANCE | MAIN, INT, OVD_MAIN, OVD_INT, OVD_CALC_INT, PEN_INT, PEN_MAIN, FROZEN_INT, FROZEN_PEN_INT, MAIN_TOP, INT_TOP, OVD_INT_TOP |
+| LOAN_NPL_BALANCE | NPL_MAIN, NPL_OVD_MAIN, NPL_INT, NPL_OVD_INT, NPL_OVD_CALC_INT, NPL_PEN_INT, NPL_PEN_MAIN, NPL_FROZEN_INT, NPL_FROZEN_PEN_INT |
+| TOP_AMOUNT | MAIN_TOP, INT_TOP, OVD_INT_TOP |
+| MAIN_AMOUNT / INT_AMOUNT | Absolute values of the corresponding ordinary balance |
+
+These are the exact selected components; the check does not include every possible account type defined elsewhere in LOAN_API. Positive and negative balances cannot cancel across components because ABS is applied before addition.
+
+##### 3. Status decision sequence
+
+The first matching IF/ELSIF condition invokes R with a GNI_MESSAGE result.
+
+| Priority | Violation | Message key |
+|---:|---|---|
+| 1 | LOAN_STATUS is NULL | GNI_SYSTEM_KREDIT_STATUS |
+| 2 | Status is not WOFF and LOAN_NPL_BALANCE is nonzero | GNI_SYSTEM_UMIDSIZ_SUB |
+| 3 | Status is WOFF and LOAN_BALANCE is nonzero | GNI_SYSTEM_BALANS_SUB |
+| 4 | Status is NORM and TOP_AMOUNT is nonzero | GNI_SYSTEM_NORM_STATUS |
+| 5 | Status is OVER or OVER60 and MAIN_AMOUNT is nonzero | GNI_SYSTEM_OVER_STATUS |
+| 6 | Status is OVER60 and INT_AMOUNT is nonzero | GNI_SYSTEM_OVER_STATUS |
+
+If no condition matches, the current row passes this procedure's checks. There is no final whitelist validation for all possible non-NULL status codes.
+
+##### 4. Illustrative scenarios
+
+Assuming all other amount components are populated and zero:
+
+- NORM with NPL_MAIN amount 100 triggers the second condition.
+- WOFF with ordinary MAIN amount 100 triggers the third condition.
+- OVER60 with ordinary interest amount 5 and no ordinary principal triggers the sixth condition.
+- A completely zero portfolio balance is excluded by the cursor and is not tested for a missing status.
+
+##### 5. Error handling and side effects
+
+The per-row WHEN OTHERS handler invokes R again with branch-customer-main-account identity and SQLERRM. No explicit status update, DML, COMMIT or ROLLBACK occurs. Whether an error aborts further checks depends on R; the routine has no independent error-collection mechanism.
+
+**Source reference:** supplied LOAN_API Body, lines 5361–5431; Specification, lines 371–373.
 
 **Signature**
 
@@ -367,13 +512,13 @@ procedure do_loan_status_control(p_branch_no   in number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_no` | IN | Branch identifier |
-| `p_customer_no` | IN | Customer identifier |
-| `p_loan_acc` | IN | Supplied `p_loan_acc` input (number) |
+| `p_branch_no` | IN | Optional branch filter; NULL removes restriction for non-NULL row values |
+| `p_customer_no` | IN | Optional customer filter using COALESCE |
+| `p_loan_acc` | IN | Optional main-account filter using COALESCE |
 
-**Dependencies:** `GNI_MESSAGE` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PORTFOLIO_LITE, GNI_MESSAGE.GET_MESSAGE. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Status/balance violations invoke R using configured message keys; per-row handler adds loan identity and SQLERRM. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -5522,8 +5667,75 @@ procedure reverse_update(p_tx_fid number);
 
 **Description**
 
-Records a loan business operation in transaction history with its document number, operation type, date, transaction ID and optional additional information. The procedure resolves the operation configuration and applies the requested history mode (`I`, `U` or `D`). It links the operation to its transaction and preserves related metadata for subsequent reporting or reversal.
+Records a loan operation and its monetary movements from posted journals, serializes operation metadata, and coordinates the lifecycle of interest-calculation residuals. It supports history modes I, U and D, with distinct insertion and deletion paths.
 
+##### 1. Resolve transaction and operation context
+
+Unless P_TRN_TYPE = 'C' (or the comparison evaluates NULL), retrieve the operation definition from LOAN_OPERATION_DESC by exact OPER_TYPE. Missing or ambiguous configuration invokes R. When P_TX_FID is NULL, allocate a local transaction FID through TRN_BROKER.GET_ID and register it as EOD with the configured caller, procedure label System Fis and branch 801. P_TX_FID is IN, so a generated local identifier is not returned through it.
+
+Validate one GLBL_TRANSACTION record with FID equal to the local FID, TRN_DATE = P_TRN_DATE, TRN_ARG = P_TRN_TYPE and TRN_CALLER = NVL(configured caller, row caller). No explicit TRN_STATE filter is applied. The C code bypasses this initial lookup but is not supported by the later history-mode dispatch.
+
+##### 2. I and U: finalize and serialize metadata
+
+For modes I and U, require NVL(G_ADDITIONAL_INFO_STATE,'FINISH') = 'FINISH'. Otherwise set the state to NULL and invoke R with the incomplete-operation message. This enforces prior FINALIZE_ADDTIONAL_PROCESS when the mapped-update or metadata workspace is in use.
+
+If the state is NULL, initialize a fresh JSON workspace via CLEAR_ADDTIONAL_DATA. If P_ADD_INFO is non-NULL, set the state to INIT and append its TAG_NAME/TAG_VALUE pairs using the VARCHAR2 ADD_ADDITIONAL_INFO overload. Close the root JSON object, obtain the CLOB output, free that output and call CLEAR_ADDTIONAL_DATA(NULL). This sequence resets package collections before history insertion.
+
+##### 3. Derive monetary movements from journals
+
+Select posted GL_JOURNAL_LINES rows (JE_STATUS = P) for the local transaction FID. Join to CS_ACCOUNT using TO_NUMBER(journal CUSTOMER_NO) = ACCOUNT_NO and journal ACCOUNT_NO = ACCOUNT_SUB. Require a non-NULL loan document and exclude ACC_TYPE = PYMT. The join has no explicit branch predicate, and the primary insert does not filter by P_DOC_NO.
+
+Compute the signed movement of each journal line using GET_GL_ACC_ACTIVE_PASSIVE on the account's BANK_ACCOUNT:
+
+| Classification | Signed movement |
+|---|---|
+| A | NVL(ENTERED_DR,0) - NVL(ENTERED_CR,0) |
+| Any other classification, including NULL | NVL(ENTERED_CR,0) - NVL(ENTERED_DR,0) |
+
+These are transaction movements, not end-of-day account balances. For example, an active principal account with a debit of 500 and credit of 100 contributes +400, while a passive account with the same amounts contributes -400.
+
+Pivot SUM(amount) by loan document and account type. The 37 explicit movement categories are MAIN, INT, MAIN_TOP, INT_TOP, OVD_MAIN, OVD_INT, OVD_INT_TOP, OVD_CALC_INT, PEN_MAIN, PEN_INT, LIM, NPL_MAIN, NPL_INT, NPL_OVD_MAIN, NPL_OVD_INT, NPL_OVD_CALC_INT, NPL_PEN_MAIN, NPL_PEN_INT, NPL_MAIN_TOP, NPL_INT_TOP, NPL_OVD_INT_TOP, LP_MAIN, FROZEN_INT, FROZEN_PEN_INT, NPL_FROZEN_INT, NPL_FROZEN_PEN_INT, NON_CUST_PYMT, MAIN_TRS, INT_TRS, TRS_CALC_INT, NPL_MAIN_TRS, NPL_INT_TRS, NPL_TRS_CALC_INT, INT_VIRT, NPL_LP_MAIN, NPL_LP_PART_MAIN and NPL_LP_PART_PYMT.
+
+The pivot inserts corresponding amount columns with the operation type, transaction date/FID, history mode and JSON. Unmatched pivot categories can remain NULL. This path can insert history for more than one loan document if the journal selection contains multiple documents. The FID column is explicitly supplied as NULL; identifier assignment depends on the target schema.
+
+##### 4. Metadata-only fallback and U semantics
+
+If the journal-based INSERT affects zero rows and the resolved operation type is non-NULL, insert a minimal history record using P_DOC_NO and the same transaction metadata. This permits a history record even when there are no qualifying posted monetary movements.
+
+Despite the mode label U, this method performs INSERT for both I and U. It does not execute an UPDATE of an existing history row for U. The separate [update_loan_history](#update-loan-history) procedure performs monetary refresh through MERGE.
+
+##### 5. D: mark history as deleted and enforce sequence control
+
+UPDATE LOAN_OPERATION_HISTORY.TRN_TYPE to D for the local FID and DOC_NO = NVL(P_DOC_NO,DOC_NO), returning the document into a local variable. There is no physical DELETE of the history row and no explicit row-count check. The scalar returned document is used for the next control; callers should ensure the intended history identity is unambiguous.
+
+When operation configuration DELETE_CONTROL = Y, query later history FIDs for that returned document, the same transaction date and TRN_TYPE different from D. A later FID is defined by TX_FID greater than the current FID, not a timestamp. If any exist, invoke R with a list of operations that must be deleted first.
+
+The status update precedes this check. Therefore a rejected deletion needs appropriate surrounding transaction handling; the procedure does not roll it back itself.
+
+Example: for document L1 and one business date, if transaction 101 is being deleted while 102 remains nondeleted, DELETE_CONTROL = Y reports 102 as a prerequisite deletion.
+
+##### 6. Residual lifecycle following history changes
+
+After the mode-specific operation, iterate history rows for the local FID and optional document. When a row's TRN_TYPE is I, call LOAN_INT_DIFF_OPERATION in CLOSE mode for the following nonzero principal movement categories. When it is D, use OPEN mode with the same mappings. No residual action is defined for U.
+
+| Nonzero history amount | Source account | Accrual account(s) |
+|---|---|---|
+| MAIN_AMOUNT | MAIN | INT |
+| NPL_MAIN_AMOUNT | NPL_MAIN | NPL_INT |
+| MAIN_TRS_AMOUNT | MAIN_TRS | TRS_CALC_INT |
+| NPL_MAIN_TRS_AMOUNT | NPL_MAIN_TRS | NPL_TRS_CALC_INT |
+| OVD_MAIN_AMOUNT | OVD_MAIN | OVD_CALC_INT, PEN_MAIN |
+| NPL_OVD_MAIN_AMOUNT | NPL_OVD_MAIN | NPL_OVD_CALC_INT, NPL_PEN_MAIN |
+
+Each call receives the history operation, document and FID, P_TRN_DATE, EOD/SOD marker D, NULL payment date and zero plan/current interest amounts. Original amount is zero for CLOSE and NULL for OPEN. The output is stored in a temporary variable and not subsequently used.
+
+As described in [loan_int_diff_operation](#loan-int-diff-operation), CLOSE marks open residuals for the specified document and account combination with the transaction FID, whereas OPEN reopens rows by CLOSE_TX_FID. The OPEN delegate's predicate is not further restricted by the account arguments; repeated OPEN calls for one FID should be understood in light of that actual predicate.
+
+##### 7. Transaction handling and error boundaries
+
+Any mode outside I, U and D reaches the final R validation. The outer WHEN OTHERS calls CLEAR_ADDTIONAL_DATA(NULL), then R(SQLERRM). It does not execute a rollback. The procedure inserts or updates history and can update residual history through delegated calls, but contains no explicit COMMIT or ROLLBACK. History, journal posting, metadata updates and residual changes must be coordinated by the surrounding operation.
+
+**Source reference:** supplied LOAN_API Body, lines 5433–5930; Specification, lines 375–380.
 
 **Signature**
 
@@ -5540,16 +5752,16 @@ procedure create_loan_history(p_oper_type VARCHAR2 default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation type selector |
-| `p_doc_no` | IN | Loan document identifier |
-| `p_trn_date` | IN | Supplied `p_trn_date` input (DATE) |
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_trn_type` | IN | Transaction direction/type selector |
-| `p_add_info` | IN | Supplied `p_add_info` input (add_info_tab) |
+| `p_oper_type` | IN | Exact operation code used to resolve LOAN_OPERATION_DESC |
+| `p_doc_no` | IN | Optional document for fallback insertion, deletion and residual processing; not a primary journal-selection filter |
+| `p_trn_date` | IN | Transaction date required to match GLBL_TRANSACTION and used in history and deletion control |
+| `p_tx_fid` | IN | Existing transaction FID; NULL can allocate a local FID that is not returned |
+| `p_trn_type` | IN | I or U inserts history; D marks existing history as deleted |
+| `p_add_info` | IN | Optional collection of additional text tag/value pairs for I/U JSON metadata |
 
-**Dependencies:** `TRN_BROKER` · [Dependency register](dependencies.md).
+**Dependencies:** TRN_BROKER, GLBL_TRANSACTION, LOAN_OPERATION_DESC, LOAN_OPERATION_HISTORY, GL_JOURNAL_LINES, CS_ACCOUNT, APEX_JSON; [get_gl_acc_active_passive](#get-gl-acc-active-passive), [finalize_addtional_process](#finalize-addtional-process), [loan_int_diff_operation](#loan-int-diff-operation). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Operation/transaction lookup failure, incomplete metadata state, invalid history mode and deletion-order violations invoke R; outer handler clears metadata workspace and reports SQLERRM. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
@@ -5562,8 +5774,50 @@ procedure create_loan_history(p_oper_type VARCHAR2 default null,
 
 **Description**
 
-Updates an existing loan-history record using the supplied transaction identifier. It retrieves the corresponding operation history, accounting journal information, account details and operation description to refresh relevant recorded attributes. The transaction must exist and identify an unambiguous history record before the update can complete.
+Refreshes the monetary movement fields of an existing loan-history operation using the currently posted accounting lines. It also applies operation-specific plan control and can invoke tranche overdue-amount correction.
 
+##### 1. Required transaction and unique history record
+
+Reject NULL P_TX_FID through R. Select exactly one LOAN_OPERATION_HISTORY record for the FID, without a document, transaction-mode or date filter. NO_DATA_FOUND, TOO_MANY_ROWS and other lookup failures are reported through separate R messages. Unlike CREATE_LOAN_HISTORY, no missing-history insert or new transaction allocation is attempted.
+
+##### 2. Reconstruct accounting movements
+
+Select GL_JOURNAL_LINES with JE_STATUS = P and the supplied transaction FID. Join CS_ACCOUNT using TO_NUMBER(CUSTOMER_NO) = ACCOUNT_NO and journal ACCOUNT_NO = ACCOUNT_SUB. Require a non-NULL loan document and exclude PYMT and CURRENT account types.
+
+For GL accounts classified A, calculate debit minus credit; otherwise calculate credit minus debit, with each entered amount normalized through NVL(...,0). The formula matches CREATE_LOAN_HISTORY. Pivot the movement sums by loan document and the 37 account types used by CREATE_LOAN_HISTORY plus FEE.
+
+##### 3. Refresh via MERGE
+
+MERGE into LOAN_OPERATION_HISTORY using the pivot result and ON (history.TX_FID = source.TX_FID). The statement has WHEN MATCHED THEN UPDATE only. It refreshes the movement columns, including FEE_AMOUNT, rather than accumulating differences onto existing values. A NULL pivot value is assigned directly to the corresponding amount field. The operation type, history mode, additional JSON, original document and transaction date are not overwritten.
+
+The merge key does not include the source loan document. Because the source groups by document, multiple source documents for one transaction may lead to multiple source rows matching the same target. Such cardinality is not resolved by an explicit aggregation across documents or a tie-breaking rule. An empty source produces no monetary update, but subsequent operation controls still execute.
+
+Example: if an existing history row records MAIN_AMOUNT = 100 and the refreshed active-account debit-minus-credit total is 80, the merge sets MAIN_AMOUNT to 80, not 180. If no qualifying posted line exists, this example's existing 100 is not explicitly reset by an empty merge source.
+
+##### 4. Apply configured controls
+
+Load LOAN_OPERATION_DESC by the original history row's OPER_TYPE. Any lookup failure invokes R with the operation and SQLERRM.
+
+| Condition | Follow-up |
+|---|---|
+| PLAN_CONTROL = Y | DO_PLAN_CONTROL(original DOC_NO), using its default logical date |
+| OPER_TYPE in PAYMENT, CLOSE, TRANCHE, WOFF_PAYMENT | LOAN_TRANCHE_API.OVD_AMOUNT_CORRECTION with original TRN_DATE, DOC_NO and TX_FID as caller FID |
+
+The plan control precedes overdue correction, and the two conditions are independent. A failure that propagates from plan control prevents reaching correction. This wrapper does not verify whether the original loan uses tranches before invoking the correction method; eligibility and the detailed effects belong to that external implementation.
+
+##### 5. Comparison and transaction boundary
+
+| Aspect | CREATE_LOAN_HISTORY | UPDATE_LOAN_HISTORY |
+|---|---|---|
+| Main action | INSERT for I/U; mark D | Matched monetary UPDATE |
+| Journal exclusion | PYMT | PYMT, CURRENT |
+| FEE pivot/amount | Not present | Present |
+| Metadata JSON | Serialized for I/U | Preserved |
+| Residual OPEN/CLOSE | Explicitly invoked for I/D | No direct invocation |
+
+The routine performs a MERGE and delegates further validation/correction; there is no explicit COMMIT, ROLLBACK or outer exception handler. A downstream error may occur after the monetary update, so the caller's transaction handling is important.
+
+**Source reference:** supplied LOAN_API Body, lines 5932–6084; Specification, line 382.
 
 **Signature**
 
@@ -5575,11 +5829,11 @@ procedure update_loan_history(p_tx_fid number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier |
+| `p_tx_fid` | IN | Required transaction FID; must identify exactly one existing history record |
 
-**Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OPERATION_HISTORY, GL_JOURNAL_LINES, CS_ACCOUNT, LOAN_OPERATION_DESC, LOAN_TRANCHE_API.OVD_AMOUNT_CORRECTION; [get_gl_acc_active_passive](#get-gl-acc-active-passive), [do_plan_control](#do-plan-control), [create_loan_history](#create-loan-history). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** NULL FID, missing/duplicate history and operation-definition lookup failures invoke R; MERGE or dependent control failures can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-history-metadata-and-reversal)
 
