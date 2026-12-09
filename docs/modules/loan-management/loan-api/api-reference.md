@@ -1121,8 +1121,35 @@ Procedure do_non_cash_loan_close(p_doc_no in varchar2,
 
 **Description**
 
-Changes the account status associated with the specified loan document. It identifies the linked loan and account records from `KRD_TEKLIF_DETAY` and `CS_ACCOUNT`, then applies the requested open (`O`) or close (`C`) action through account services. It also interacts with loan-category handling where required by the operation.
+Requests opening or closing of all eligible accounts linked to a loan, then invokes an overdraft-category status update when the contract is of type OV. It is an account-status wrapper, not a direct change to KRD_TEKLIF_DETAY.LOAN_STATUS or KDATE.
 
+##### 1. Load contract and normalize action
+
+Assign UPPER(P_STATUS) to a VARCHAR2(1) local variable. Read exactly one KRD_TEKLIF_DETAY record by SENED_NO = P_DOC_NO. NO_DATA_FOUND invokes R with a loan-not-found message; other lookup errors invoke R with a generic search message. A multi-character normalized action can fail during local initialization before the executable block.
+
+##### 2. Linked account processing
+
+Select CS_ACCOUNT records whose LOAN_DOC_NO matches the loaded document and ACC_TYPE != PYMT. The query does not restrict balances, currency, existing closure status or tranche number. NULL account types do not satisfy the inequality.
+
+| Normalized action | Delegated account operation |
+|---|---|
+| O | GLBL_HESAP.HESAPNO_AC |
+| C | GLBL_HESAP.HESAPNO_KAPA |
+| Other or NULL | R with accepted-action message, if the loop is entered |
+
+Pass each account's branch, account number and subaccount, receiving PRESULT into L_ERR. The source does not inspect L_ERR after either call. The action validation occurs inside the loop; if no qualifying accounts exist, an unsupported one-character action may pass without that error. The cursor has no explicit ordering.
+
+Example: for a document with MAIN, INT and PYMT accounts, action C requests closure of MAIN and INT only. Whether the services accept closure of accounts with nonzero balances is not determined by this wrapper.
+
+##### 3. Overdraft category synchronization
+
+After account iteration, if KREDIT_KHAT = OV, call LOAN_CATEGORY_API.CHANGE_OV_STATUS with the contract's MUSTERI_NO. The category call is customer-scoped and does not receive the requested action or document number. It also occurs when the account cursor is empty, provided execution reaches it.
+
+##### 4. Transaction scope
+
+No explicit DML, COMMIT or ROLLBACK is present in the wrapper. Effects and error behavior of account and category services belong to their own implementations. The routine does not check returned account-service error codes or establish that all status changes succeed. See [do_Loan_Close_With_Collateral_Out](#do-loan-close-with-collateral-out) for a caller that separately updates contract closure records.
+
+**Source reference:** Body lines 9051–9088.
 
 **Signature**
 
@@ -1136,11 +1163,11 @@ procedure change_account_status(p_doc_no in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_status` | IN | Supplied `p_status` input (varchar2) |
+| `p_status` | IN | Case-normalized one-character action O (open) or C (close); validated inside account loop |
 
-**Dependencies:** `GLBL_HESAP`, `LOAN_CATEGORY_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, CS_ACCOUNT, GLBL_HESAP.HESAPNO_AC, GLBL_HESAP.HESAPNO_KAPA, LOAN_CATEGORY_API.CHANGE_OV_STATUS. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Contract lookup errors and invalid action inside a nonempty account loop invoke R; dependent exceptions propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -2207,8 +2234,36 @@ procedure recalculate_int_payment_plan(p_doc_no               in varchar2,
 
 **Description**
 
-Aligns the repayment plan for a loan with a supplied payment amount, account type and date. It reads the relevant entries from `LOAN_PAYMENT_PLAN` and updates plan amounts or states to reflect the requested alignment. Only plan rows matching the loan and applicable payment context are affected.
+Applies a supplied positive payment to existing standard loan-plan installments in ascending maturity-date order, closing fully paid rows and updating a partially paid row. It changes schedule data only; it does not itself debit a payment account or create accounting entries.
 
+##### 1. Payment sign and row selection
+
+Initialize a local remaining amount to ABS(P_PAYMENT_AMOUNT). A strictly positive input enters allocation. A negative input invokes R; zero or NULL does not enter either processing branch.
+
+Join LOAN_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by ACC_TYPE. Select rows with HAS_PAYMENT_PLAN_YN = Y, exact document and account type, and IS_CLOSED = N. Order by PLAN_DATE ascending. No PLAN_DATE <= P_DATE filter is applied to this allocation cursor, so future installments can receive payments. There is no secondary ordering for equal dates.
+
+##### 2. Full and partial installment settlement
+
+Calculate outstanding installment amount as PAYMENT_AMOUNT minus NVL(PAID_AMOUNT,0).
+
+| Condition | Update by document and row FID |
+|---|---|
+| Remaining payment >= outstanding | Set PAID_AMOUNT = PAYMENT_AMOUNT, IS_CLOSED = Y and PAID_DATE = P_DATE; subtract outstanding from remaining payment |
+| Remaining payment < outstanding | Add remaining payment to NVL(PAID_AMOUNT,0), set PAID_DATE = P_DATE and reset remaining payment to zero |
+
+Exit when the remaining amount equals zero. The partial branch leaves IS_CLOSED unchanged. No independent validation of the outstanding amount's sign or nullability is present.
+
+Example: for installments of 100 and 200 with previously paid amounts 30 and 0 respectively, a payment of 120 closes the first row by allocating 70 and allocates the remaining 50 to the second. The second row remains open with 150 outstanding. This is an illustrative calculation, not a runtime result.
+
+##### 3. Zero-amount cleanup
+
+After the positive-payment loop, update every LOAN_PAYMENT_PLAN row for the same document where PLAN_DATE <= P_DATE and PAYMENT_AMOUNT = 0. Set IS_CLOSED = Y and PAID_DATE = NULL. This cleanup is not limited to P_ACC_TYPE or rows that were previously open. It does not run when the input amount is zero, NULL or negative.
+
+##### 4. Unallocated remainder and transaction scope
+
+No final check rejects a positive remaining payment after all eligible rows have been exhausted; no remainder is returned. The method does not change scheduled PAYMENT_AMOUNT or perform accounting postings. It contains direct UPDATE statements but no explicit COMMIT, ROLLBACK or local exception handler. Callers must establish the validity of the requested payment and handle transaction atomicity.
+
+**Source reference:** Body lines 8744–8792.
 
 **Signature**
 
@@ -2224,13 +2279,13 @@ Procedure do_schedule_allignment(p_doc_no         In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_payment_amount` | IN | Supplied `p_payment_amount` input (Number) |
-| `p_acc_type` | IN | Loan account type |
-| `p_date` | IN | Effective/processing date |
+| `p_payment_amount` | IN | Positive amount to allocate; negative invokes R; zero/NULL is a no-op |
+| `p_acc_type` | IN | Exact account type used for the allocation cursor, not the zero-amount cleanup |
+| `p_date` | IN | PAID_DATE value and cutoff for zero-amount cleanup; not an allocation-date cutoff |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Negative payment amount invokes R; SQL errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2243,8 +2298,53 @@ Procedure do_schedule_allignment(p_doc_no         In Varchar2,
 
 **Description**
 
-Adjusts a loan's commission repayment schedule for the requested option, amount and plan type. The procedure reads facility and commission-plan information, then updates `KRD_KOM_PLAN_DETAY` and related accounting records where the selected commission operation requires it. The migration indicator and option code affect the chosen processing path.
+Adjusts the commission repayment schedule for collection or cancellation of collection. Positive amounts are distributed to the oldest active installments; negative amounts reverse previously paid amounts starting from the latest installment. No journal entry is created by this routine.
 
+##### 1. Resolve facility and initial amount
+
+Select grouped facility identity and SUM(NVL(KR_KOM_GELIR,0)) from KRD_TESIS joined to CS_ACCOUNT by customer/account number and subaccount in (KREDI_HESAP_NO, TAKIP_HESAP_NO). Use SENED_NO = NVL(P_DOC_NO,SENED_NO). The join has no explicit branch predicate and the aggregate is over the joined rows, not distinct facilities. A facility with multiple matching account rows can therefore contribute its commission value multiple times.
+
+The SELECT INTO must yield one group. NO_DATA_FOUND invokes GLOG.ASSERT# with G_MESG('KREDI_HESAPNO_EKNO', P_DOC_NO) and code 2034. Multiple groups are not caught by this local handler. Passing NULL as document does not establish a safe batch-processing mode: the scalar lookup can return multiple groups. The initial running amount is the resulting aggregate D_KRD_TUT.
+
+##### 2. Mode dispatch
+
+| Input amount | Option code | Active processing |
+|---|---|---|
+| Positive | T | Collection |
+| Positive | Other or NULL | No schedule-row update |
+| Negative | T or K | Collection cancellation |
+| Negative | Other or NULL | No schedule-row update |
+| Zero or NULL | Any | No schedule-row update |
+
+The facility lookup precedes all these branches. For any positive input with P_MIG_STATUS = 1, add the input amount to the local running commission amount before option-specific processing. This migration adjustment does not directly update the facility table.
+
+##### 3. Positive collection (T)
+
+Select KRD_KOM_PLAN_DETAY rows for the resolved document and exact ANAPARA_FAIZ = P_PLAN_TYPE with NVL(DURUM,'A') = A. Order by VADE ascending. No cutoff at the logical date is applied.
+
+For each installment let outstanding = TAKSIT_TUTAR - NVL(ODENEN_TUTAR,0). If the remaining payment covers outstanding, subtract it from D_KRD_TUT, set DURUM = T, ODENEN_TUTAR = TAKSIT_TUTAR, ISL_TAR = GLBL.GETSYSDATE, SON_OD_TUT = the original P_AMOUNT and SON_QALIQ = D_KRD_TUT. Subtract outstanding from the remaining payment.
+
+Otherwise subtract the remaining payment from D_KRD_TUT, increase ODENEN_TUTAR by the remaining payment, update ISL_TAR, SON_OD_TUT and SON_QALIQ identically, and set remaining payment to zero. The partial branch does not change DURUM. Exit when the remaining payment equals zero.
+
+SON_OD_TUT stores the original operation amount on each updated row, not the amount allocated specifically to that row.
+
+##### 4. Negative collection cancellation (T or K)
+
+Initialize remaining reversal to -P_AMOUNT. Select matching document/plan-type rows with DURUM NOT IN ('I') and NVL(ODENEN_TUTAR,0) > 0, ordered by VADE descending. NULL DURUM does not satisfy the NOT IN predicate.
+
+If the remaining reversal covers the row's paid amount, add that paid amount to D_KRD_TUT, set DURUM = A, ODENEN_TUTAR = 0, SON_OD_TUT = NULL and SON_QALIQ = D_KRD_TUT. Otherwise add the remaining reversal to D_KRD_TUT, set DURUM = A, reduce ODENEN_TUTAR by that amount, clear SON_OD_TUT and update SON_QALIQ. Decrease or clear the remaining reversal accordingly and exit when it equals zero. The cancellation updates do not reset ISL_TAR.
+
+##### 5. Worked example
+
+Assume a valid single facility lookup, two active installments of 60 and 40, both unpaid, and an initial D_KRD_TUT of 100. A collection of 75 (option T, migration status 0) closes the first installment at 60 paid, with SON_QALIQ = 40, and partially pays the second by 15, with SON_QALIQ = 25. Both rows receive SON_OD_TUT = 75.
+
+For a separate cancellation of 20 against these paid amounts, the latest installment's 15 is reversed first and another 5 is reversed from the earlier installment. The resulting paid amounts are 55 and 0. The running SON_QALIQ depends on the initial facility aggregate at the time of cancellation, not on a previously saved local variable.
+
+##### 6. Transaction and validation boundaries
+
+Neither the collection nor cancellation path checks for an unallocated remainder at the end. The routine does not explicitly validate option codes, plan types, dates or negative installment balances. UPDATE predicates use SENED_NO, ANAPARA_FAIZ and FID. There is no explicit COMMIT or ROLLBACK. It does not directly modify facility balances or create journal entries. [do_commission_recognition](#do-commission-recognition) invokes this procedure for commission-recognition schedule adjustment.
+
+**Source reference:** Body lines 8794–8913.
 
 **Signature**
 
@@ -2260,15 +2360,15 @@ Procedure do_com_schedule_allignment(p_doc_no      In Varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_option_code` | IN | Supplied `p_option_code` input (Varchar2) |
-| `p_amount` | IN | Amount supplied for processing |
-| `p_plan_type` | IN | Supplied `p_plan_type` input (Varchar2) |
-| `p_mig_status` | IN | Supplied `p_mig_status` input (Number) |
+| `p_doc_no` | IN | Facility/commission schedule document; NULL may make the initial scalar lookup ambiguous |
+| `p_option_code` | IN | T for positive collection; T/K for negative cancellation |
+| `p_amount` | IN | Signed operation amount: positive collection, negative cancellation |
+| `p_plan_type` | IN | Exact ANAPARA_FAIZ selector |
+| `p_mig_status` | IN | 1 adds positive input to the initial running commission total; default 0 |
 
-**Dependencies:** `GLOG` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TESIS, CS_ACCOUNT, KRD_KOM_PLAN_DETAY, GLBL.GETSYSDATE, GLOG.ASSERT#, G_MESG. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing facility/account group invokes GLOG.ASSERT#; other SQL errors propagate. Unsupported option codes do not explicitly raise an error. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -4457,8 +4557,33 @@ Function get_amount_for_pen_calc(p_doc_no        In Varchar2,
 
 **Description**
 
-Retrieves time-dependent interest flow-rate information for the specified loan as of the requested date. The function reads matching records from `LOAN_FLOW_RATIO_INFO`, taking their effective periods into account. The full-information flag controls the level of rate detail returned in the `LOAN_FLOW_RATE_TAB` collection.
+Returns an initialized LOAN_FLOW_RATE_TAB collection containing the configured interest-rate intervals for a loan. It optionally clips interval start dates to a reference date. The method is a data accessor, not an interest calculator.
 
+##### 1. Filter and date projection
+
+Read LOAN_FLOW_RATIO_INFO by exact DOC_NO.
+
+| P_FULL_INFO | Selected records | Returned BEGIN_DATE |
+|---|---|---|
+| Y | All matching document rows | Original BEGIN_DATE |
+| N (default) | END_DATE >= P_DATE | GREATEST(original BEGIN_DATE, P_DATE) |
+| Other or NULL | No matching rows | Not applicable |
+
+END_DATE is returned unchanged. The default mode includes intervals ending exactly on P_DATE. It does not require the interval to start before the reference date, so future intervals are included. No maturity-date join or interval-overlap validation is present.
+
+For example, assume rate intervals 1–31 January (12%) and 1–28 February (14%). With P_DATE = 15 January and P_FULL_INFO = N, the first returned interval starts on 15 January and the second remains unchanged. With Y, both original intervals are retained.
+
+##### 2. Construct result records
+
+For each selected row, append LOAN_FLOW_RATE_TYPE with BEGIN_DATE, END_DATE and INT_RATIO from the query. Set OFFER_AMOUNT, MAIN_PYMT_PERIOD and INT_PYMT_PERIOD to NULL explicitly. The function does not return PEN_INT_RATIO, although the source table contains interest-rate information used elsewhere for penalty calculations.
+
+The cursor has no ORDER BY; collection order is not a documented chronological guarantee. Duplicate or overlapping intervals are returned without merging or rejection.
+
+##### 3. Empty results and side effects
+
+Return the initialized collection even if it contains no elements. A NULL reference date with N mode normally yields no selected rows. No explicit DML, COMMIT, ROLLBACK or local exception handler. The consumer must interpret the intervals and ensure rate coverage when required.
+
+**Source reference:** Body lines 9583–9611.
 
 **Signature**
 
@@ -4474,14 +4599,14 @@ FUNCTION get_flow_ratio_info(p_doc_no    VARCHAR2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_date` | IN | Effective/processing date |
-| `p_full_info` | IN | Supplied `p_full_info` input (varchar2) |
+| `p_date` | IN | Reference date for N-mode selection and lower-bound clipping |
+| `p_full_info` | IN | Y returns original intervals; N returns intervals ending on/after reference date |
 
-**Returns:** `LOAN_FLOW_RATE_TAB` result; interpretation follows the documented purpose and source processing.
+**Returns:** Initialized LOAN_FLOW_RATE_TAB; each element contains interval start/end and interest ratio, with the other three constructor fields NULL.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_FLOW_RATIO_INFO, LOAN_FLOW_RATE_TAB, LOAN_FLOW_RATE_TYPE. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; query or collection errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -4494,8 +4619,37 @@ FUNCTION get_flow_ratio_info(p_doc_no    VARCHAR2,
 
 **Description**
 
-Retrieves loan rate-stoppage or suspension information applicable to the specified contract and date. It reads relevant intervals from `LOAN_STOP_RATIO_INFO`, with information type and full-detail parameters controlling the result. The function returns the selected stop-rate records as a `LOAN_STOP_RATE_TAB` collection.
+Returns configured interest-calculation stop intervals associated with a loan. It filters by requested account-group type and optionally clips interval starts to a reference date. It does not determine whether interest is actually calculated during an interval.
 
+##### 1. Loan and account-group selection
+
+Join LOAN_STOP_RATIO_INFO to KRD_TEKLIF_DETAY by document. Require the requested DOC_NO and at least one of the following predicates:
+
+- ACC_GROUP_TYPE = NVL(P_INFO_TYPE, ACC_GROUP_TYPE)
+- P_INFO_TYPE = ALL
+- ACC_GROUP_TYPE = ALL
+
+The default P_INFO_TYPE is INT; therefore INT and ALL intervals are normally returned. P_INFO_TYPE = ALL also admits rows with NULL ACC_GROUP_TYPE through its independent OR predicate. A NULL P_INFO_TYPE matches any non-NULL ACC_GROUP_TYPE through the first predicate. No contract-closure condition is applied.
+
+##### 2. Full versus reference-date mode
+
+| P_FULL_INFO | Date selection | Returned start |
+|---|---|---|
+| Y | All group-matching intervals | Original BEGIN_DATE |
+| N | END_DATE >= LEAST(P_DATE, BITME_TAR) | GREATEST(BEGIN_DATE, P_DATE) |
+| Other or NULL | No rows | Not applicable |
+
+END_DATE remains unchanged. The maturity cap applies only to the selection cutoff, not to the returned start. For example, if maturity is 31 January, reference date is 10 February and a stop interval ends 5 February, it can pass the filter but return a start of 10 February, later than its end. No clipping to the returned end or validity check is performed. NULL P_DATE or BITME_TAR makes the N-mode cutoff NULL.
+
+##### 3. Output fields and ordering
+
+Append a LOAN_STOP_RATE_TYPE with BEGIN_DATE and END_DATE for each selected record. The collection does not preserve ACC_GROUP_TYPE or CALC_INT_IN_STOP as fields. There is no ORDER BY, deduplication or merge of overlapping intervals. A missing matching contract yields an empty initialized collection rather than a scalar lookup error.
+
+##### 4. Side effects and relationship
+
+No explicit DML, COMMIT, ROLLBACK or local exception handler. The returned intervals are used by other calculations, including [get_plan_error](#get-plan-error); their interpretation belongs to those consumers. Compare [get_flow_ratio_info](#get-flow-ratio-info), which has no maturity join and returns INT_RATIO with each interval.
+
+**Source reference:** Body lines 9612–9641.
 
 **Signature**
 
@@ -4512,15 +4666,15 @@ FUNCTION get_stop_ratio_info(p_doc_no    VARCHAR2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_date` | IN | Effective/processing date |
-| `p_full_info` | IN | Supplied `p_full_info` input (varchar2) |
-| `p_info_type` | IN | Supplied `p_info_type` input (varchar2) |
+| `p_date` | IN | Reference date for N-mode clipping; selection uses the earlier of this date and maturity |
+| `p_full_info` | IN | Y preserves original intervals; N filters by date and clips starts |
+| `p_info_type` | IN | Account-group selector; ALL records are included for specific selectors |
 
-**Returns:** `LOAN_STOP_RATE_TAB` result; interpretation follows the documented purpose and source processing.
+**Returns:** Initialized LOAN_STOP_RATE_TAB with begin/end date records; empty when no rows qualify.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_STOP_RATIO_INFO, KRD_TEKLIF_DETAY, LOAN_STOP_RATE_TAB, LOAN_STOP_RATE_TYPE. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; query or collection errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -4533,8 +4687,32 @@ FUNCTION get_stop_ratio_info(p_doc_no    VARCHAR2,
 
 **Description**
 
-Returns the dates or day identifiers treated as incorrect under the package's calendar rules for the supplied date. The pipelined function produces a row set that can be consumed by SQL. It is used for date/calendar evaluation and does not modify the loan account.
+Returns a pipelined sequence of integer day identifiers. Despite the name and the later calendar-specific logic, the supplied active path emits every integer from 1 through 31 independently of P_DATE.
 
+##### 1. Actual execution path
+
+The first executable loop runs T from 1 to 31 and calls PIPE ROW(NUMBER_RT(N => T)) for each value. An unconditional RETURN follows immediately. No date calculation or date validation is performed before that return.
+
+The function therefore emits 31 rows even for February, months of 30 days, or a NULL input. A SQL consumer can read the values through TABLE(GET_INCORRECT_DAYS(...)); a consumer requiring ordered SQL output should specify ORDER BY N.
+
+##### 2. Unreachable calendar logic
+
+After the unconditional return, the body contains day/month extraction and LAST_DAY calculations. That unreachable code would emit 28–31 for a non-leap-year February 28, 29–31 for the relevant leap-year February dates (and the other February end-date condition), or 30–31 for day 30 of a 30-day month. It is not part of the current effective function behavior.
+
+The source does not establish why the early return was introduced or whether callers are intended to rely on it. No alternative calendar policy is inferred.
+
+##### 3. Practical results
+
+| P_DATE | Current emitted identifiers | Number of rows |
+|---|---|---:|
+| 2026-02-28 | 1 through 31 | 31 |
+| 2024-02-29 | 1 through 31 | 31 |
+| 2026-04-30 | 1 through 31 | 31 |
+| NULL | 1 through 31 | 31 |
+
+No table access, DML, COMMIT or ROLLBACK occurs in the active path. See [get_incorrect_days_count](#get-incorrect-days-count) for its distinct NULL-input handling.
+
+**Source reference:** Body lines 9642–9681.
 
 **Signature**
 
@@ -4547,13 +4725,13 @@ function get_incorrect_days(p_date date) return NUMBER_TT
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective/processing date |
+| `p_date` | IN | Declared date input; not used by the currently reachable pipelined path |
 
-**Returns:** `NUMBER_TT` result; interpretation follows the documented purpose and source processing.
+**Returns:** Pipelined NUMBER_TT containing 31 NUMBER_RT rows with N = 1 through 31.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** NUMBER_TT, NUMBER_RT. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error in the reachable path. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -4566,8 +4744,30 @@ function get_incorrect_days(p_date date) return NUMBER_TT
 
 **Description**
 
-Counts the dates identified as incorrect by the package's calendar/day-validation logic for the supplied date. The function returns a numeric count and does not modify loan or payment-plan data.
+Returns the number of rows produced by GET_INCORRECT_DAYS for a non-NULL date, or a dedicated sentinel for NULL.
 
+##### 1. NULL-input guard
+
+If P_DATE IS NULL, return -1 immediately. The pipelined helper is not invoked in this case. This differs from directly invoking GET_INCORRECT_DAYS(NULL), which emits 31 rows.
+
+##### 2. Count the helper's output
+
+For non-NULL input, SELECT COUNT(*) FROM TABLE(GET_INCORRECT_DAYS(P_DATE)) into L_COUNT and return it. Because the supplied helper's active path always emits 1 through 31, the current normal return value for every non-NULL date is 31. The wrapper itself does not hardcode 31; its result depends on the helper.
+
+| Input | Current result |
+|---|---:|
+| 28 February in a non-leap year | 31 |
+| 29 February in a leap year | 31 |
+| Any other non-NULL date | 31 |
+| NULL | -1 |
+
+The method is therefore not currently a count of calendar-invalid day numbers for a given month. If the helper's implementation changes, non-NULL results can change without altering this wrapper.
+
+##### 3. Side effects
+
+No direct database table access beyond querying the pipelined collection, no DML, COMMIT or ROLLBACK, and no explicit exception handler. The helper's execution errors propagate.
+
+**Source reference:** Body lines 9682–9693.
 
 **Signature**
 
@@ -4579,13 +4779,13 @@ function get_incorrect_days_count(p_date date) return number;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective/processing date |
+| `p_date` | IN | Date passed to the helper; NULL returns -1 without invoking it |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER: -1 for NULL input; otherwise row count from GET_INCORRECT_DAYS (currently 31).
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** [get_incorrect_days](#get-incorrect-days), NUMBER_TT. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; helper or SQL exceptions propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -5424,8 +5624,29 @@ procedure create_journal_entries(p_oper_type in varchar2,
 
 **Description**
 
-Checks journal or account totals for the specified branch, customer and subaccount. It retrieves relevant account information from `CS_ACCOUNT` and validates the monetary components used in the journal-control calculation, including principal and interest totals. Negative amounts in the controlled components are reported instead of being treated as valid posting values.
+Acts as a guard for a journal operation involving a specific account. The active implementation checks whether the account is linked to a loan and has an account type other than PYMT. It does not calculate or validate principal, interest or negative monetary totals.
 
+##### 1. Account identification
+
+Count CS_ACCOUNT records using all three exact predicates: BRANCH_ID = P_BRANCH_ID, ACCOUNT_NO = P_CUSTOMER_NO and ACCOUNT_SUB = P_ACCOUNT_SUB. Also require LOAN_DOC_NO IS NOT NULL and ACC_TYPE NOT IN ('PYMT'). No balance, closure-date, journal identifier or loan-status predicate is applied.
+
+##### 2. Control outcome
+
+| Matching account condition | Result |
+|---|---|
+| Linked to a loan, non-NULL ACC_TYPE other than PYMT | Invoke R |
+| Linked to a loan, ACC_TYPE = PYMT | Not selected by the guard |
+| No loan-document link | Not selected |
+| NULL ACC_TYPE | Not selected by the NOT IN predicate |
+| No matching account identity | No error from this guard |
+
+A count greater than zero invokes R with the source's application message. That message appears as question marks in the supplied text, so its original wording cannot be reliably reconstructed. The exact error number and downstream behavior of R are external to this routine.
+
+##### 3. Side effects
+
+This procedure performs only a SELECT COUNT and conditional error call. It neither posts nor modifies journal entries, and contains no explicit COMMIT or ROLLBACK. A normal return does not establish that all other journal controls have passed.
+
+**Source reference:** supplied LOAN_API Body lines 8487–8504.
 
 **Signature**
 
@@ -5439,13 +5660,13 @@ procedure do_journal_control(p_branch_id   IN Number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_id` | IN | Supplied `p_branch_id` input (Number) |
-| `p_customer_no` | IN | Customer identifier |
-| `p_account_sub` | IN | Supplied `p_account_sub` input (Number) |
+| `p_branch_id` | IN | Exact CS_ACCOUNT branch identifier |
+| `p_customer_no` | IN | Exact CS_ACCOUNT.ACCOUNT_NO (customer/account number) |
+| `p_account_sub` | IN | Exact CS_ACCOUNT.ACCOUNT_SUB |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Matching loan-linked non-PYMT account invokes R; message encoding is unreadable in the supplied source. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
