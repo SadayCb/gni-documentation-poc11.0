@@ -2381,8 +2381,58 @@ Procedure do_com_schedule_allignment(p_doc_no      In Varchar2,
 
 **Description**
 
-Builds or updates a special repayment schedule for a loan using the requested principal amount, interest rate, calculation convention and optional annuity or remaining-interest values. It uses temporary schedule data in `ODEME_PLAN_TMP2` while preparing the result. The procedure supports a loan-specific schedule rather than returning a generic preconfigured plan.
+Recalculates a special repayment schedule in ODEME_PLAN_TMP2, respecting user-entered principal or combined-payment overrides. Unlike the standard and annuity pipelined functions, it updates existing temporary rows directly and returns no collection.
 
+##### 1. Determine schedule counts and starting amount
+
+At each retry, query ODEME_PLAN_TMP2 without a document filter. Count all rows and count rows for which NVL(ANAPARA_ORG,0) + COALESCE(CEMI_ORG,0) = 0. These become L_MAIN_PAY_MONTHS and L_NOT_SPECIAL_MONTHS respectively. The latter count is used as the number of ordinary annuity periods. Correct isolation of the temporary workspace is therefore important; table/session behavior is not established by the supplied package.
+
+Set remaining principal to P_OFFER_AMOUNT and previous calculation date to P_BEGIN_DATE. Initialize working annuity from P_ANNUITY_AMOUNT. If NULL, calculate:
+
+`ROUND(remaining principal × rate × (1 + rate/1200)^n / (((1 + rate/1200)^n - 1) × 1200), 2)`
+
+Here n is the ordinary-period count and rate is the input annual percentage. Any exception in this calculation falls back to remaining principal × (1 + P_INT_RATIO) / total row count. This fallback uses the input percentage directly without dividing by 100. Errors in that fallback are not caught again locally.
+
+##### 2. Select rows and calculate interest
+
+Iterate only rows for P_DOC_NO in ascending ANAPARA_ODE_TAR. The cursor selects ROWNUM RN in the same query as ORDER BY, so the assigned RN is not necessarily a chronological row number. Row count tests use the earlier table-wide count.
+
+For a payment date different from GLBL.GETSYSDATE, calculate two-decimal interest as remaining principal × P_INT_RATIO / 100 × DAY_COUNT_BASIS_NEW(previous date, payment date, convention) and add the prior accumulator. If RN = 1 and NVL(P_REMAIN_INT_AMOUNT,0) > 0, add that remaining interest. When the interest grace flag is X, retain the accumulator without payment; for Y, retain it unless P_CALC_INT_INT_GRACE = N, which clears it. For other flag values, transfer the accumulator to payable interest and reset it.
+
+For a row dated exactly the logical business date, preserve the existing FAIZ_T_TUTAR and ANAPARA_T_TUTAR; do not perform the preceding recalculation on that row.
+
+##### 3. Principal payment precedence
+
+For rows not on the logical date, branch by original user-entered values:
+
+| Condition | Principal |
+|---|---|
+| ANAPARA_ORG defaults to zero or CEMI_ORG is nonzero, and principal grace X/Y | 0 |
+| Same outer condition, no combined override, and not grace | GREATEST(working annuity - payable interest,0) |
+| Same outer condition, combined override nonzero, and not grace | GREATEST(CEMI_ORG - payable interest,0) |
+| Otherwise | Original ANAPARA_ORG |
+
+Within the first three cases, RN equal to total row count forces principal to remaining amount, overriding the earlier grace/combined-payment decision. The original-principal branch does not use that final-row override. Round principal to two decimals.
+
+Example: with working annuity 110 and payable interest 10, an ordinary eligible row uses principal 100. A combined override of 90 uses principal 80; an explicit original principal of 60 (without a combined override) uses 60. These examples assume nonfinal rows outside the logical date and no principal grace.
+
+##### 4. Update the temporary schedule
+
+Reduce remaining principal through GREATEST(remaining - principal,0). Update the current ROWID in ODEME_PLAN_TMP2: ANAPARA_T_TUTAR, FAIZ_T_TUTAR, ANAPARA_KALAN_TUTAR and CEMI_ODENIS = principal + interest. Advance the previous calculation date.
+
+When remaining principal is zero or less, subtract (total row count - RN) × working annuity from the remaining variable and exit the loop. This synthetic negative remainder represents early payoff relative to the row count. The method does not explicitly clear untouched later rows on early exit.
+
+##### 5. Iterative adjustment
+
+Increment the simulation counter. At 333 iterations, return immediately. If the remaining variable is zero, obtain the maximum difference between CEMI_ODENIS and the working annuity on the document's latest ordinary-override-free payment date, defaulting to zero.
+
+When remaining/difference is nonzero and adding ROUND(remaining / ordinary-period count, 2) changes the working annuity, update it by that amount and retry through GOTO. The ABS(...) >= 0 condition is not a positive tolerance; the effective convergence check is whether the rounded adjustment changes the annuity. The routine may adjust even an explicitly supplied initial P_ANNUITY_AMOUNT. A zero ordinary-period count can cause division by zero.
+
+##### 6. Effects and limitations
+
+This procedure writes directly to ODEME_PLAN_TMP2 on each simulation and may overwrite those rows on retries. It does not insert missing rows, post journals, or directly update a permanent loan plan. There is no explicit COMMIT or ROLLBACK or outer exception handler. A normal return after the iteration cap does not certify exact convergence or a fully paid schedule.
+
+**Source reference:** Body lines 10837–10992.
 
 **Signature**
 
@@ -2402,17 +2452,17 @@ Procedure get_special_schedule(p_doc_no             In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_begin_date` | IN | Supplied `p_begin_date` input (Date) |
-| `p_offer_amount` | IN | Supplied `p_offer_amount` input (Number) |
-| `p_int_ratio` | IN | Supplied `p_int_ratio` input (Number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_calc_int_int_grace` | IN | Supplied `p_calc_int_int_grace` input (varchar2) |
-| `p_annuity_amount` | IN | Supplied `p_annuity_amount` input (Number) |
-| `p_remain_int_amount` | IN | Supplied `p_remain_int_amount` input (number) |
+| `p_begin_date` | IN | Initial calculation start date |
+| `p_offer_amount` | IN | Initial remaining principal |
+| `p_int_ratio` | IN | Annual percentage used in accrual and initial annuity calculation |
+| `p_int_calc_type` | IN | Day-count convention |
+| `p_calc_int_int_grace` | IN | N clears accrued interest on Y grace rows; original parameter spelling preserved |
+| `p_annuity_amount` | IN | Optional initial annuity; may be adjusted by retry logic |
+| `p_remain_int_amount` | IN | Positive amount added when cursor RN equals one |
 
-**Dependencies:** `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** ODEME_PLAN_TMP2, GLBL.GETSYSDATE, GLBL_FAIZ.DAY_COUNT_BASIS_NEW. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit public business error; initial annuity calculation has a catch-all fallback, other calculation and DML failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2425,8 +2475,35 @@ Procedure get_special_schedule(p_doc_no             In Varchar2,
 
 **Description**
 
-Retrieves a previously generated schedule using its identifier. It selects the matching schedule information from the temporary or generated schedule data and prepares it for subsequent use. If no record exists for the supplied identifier, the procedure reports the missing schedule.
+Replays saved schedule-generation parameters through CREATE_SCHEDULE. It does not retrieve already-calculated installment rows or return a schedule collection directly.
 
+##### 1. Retrieve saved parameter record
+
+SELECT * INTO a CREATE_SCHEDULE_PARAMETRS row where FID equals P_FID. NO_DATA_FOUND invokes R with the supplied identifier. Duplicate rows and other query errors are not handled by that specific exception handler.
+
+##### 2. Deserialize rate configuration
+
+Initialize LOAN_FLOW_RATE_TAB and LOAN_STOP_RATE_TAB. If the stored flow-rate JSON column is non-NULL, parse it through APEX_JSON.PARSE, obtain the count of loan_flow_rate_tab and iterate its 1-based elements. Construct each LOAN_FLOW_RATE_TYPE from:
+
+| JSON element field | Getter |
+|---|---|
+| begin_date, end_date | APEX_JSON.GET_DATE |
+| offer_amount, int_ratio | APEX_JSON.GET_NUMBER |
+| main_pymt_period, int_pymt_period | APEX_JSON.GET_NUMBER |
+
+Parse the separate non-NULL stop-rate JSON column and construct LOAN_STOP_RATE_TYPE elements from begin_date and end_date under loan_stop_rate_tab. If either saved JSON column is NULL, set that corresponding collection to NULL rather than returning the originally initialized empty collection. The code does not independently validate the JSON structure, date coverage or overlapping rate intervals.
+
+##### 3. Replay the saved generation request
+
+Forward the saved schedule number, collection name, FK_ID, document, memorandum, customer and transaction ID; start/principal/interest/maturity dates and preferred payment day; offer and overdue amounts; rate, convention, annuity limits, minimum principal amount, remaining interest; grace patterns, payment periods, product, same-annuity and interest-in-grace flags, return type and reconstructed collections to [create_schedule](#create-schedule).
+
+The procedure passes these values as named arguments. Parameters of CREATE_SCHEDULE not included in this call retain their declared defaults. This is regeneration from the saved request; the resulting rows and side effects can depend on current data, calendar and generator behavior. It is not a snapshot guarantee.
+
+##### 4. Output, errors and transaction scope
+
+The procedure has no OUT parameter or direct INSERT/UPDATE/DELETE/COMMIT/ROLLBACK. Its actual schedule persistence, collection changes and transaction behavior are delegated to CREATE_SCHEDULE. JSON errors and downstream failures can propagate. The only explicit local application error is a missing saved FID.
+
+**Source reference:** Body lines 10993–11079.
 
 **Signature**
 
@@ -2438,11 +2515,11 @@ Procedure get_created_schedule(p_fid number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_fid` | IN | Supplied `p_fid` input (number) |
+| `p_fid` | IN | Saved generation-parameter record FID, not an installment-row identifier |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** CREATE_SCHEDULE_PARAMETRS, APEX_JSON, LOAN_FLOW_RATE_TYPE, LOAN_STOP_RATE_TYPE; [create_schedule](#create-schedule). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing saved record invokes R; other lookup, JSON and delegated errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -3257,8 +3334,27 @@ Function is_Payment_Date(p_Document_No In Varchar2, p_Date Date)
 
 **Description**
 
-Generates a repayment schedule from the selected memorandum using the supplied interest ratio, calculation type and interest amount. The pipelined function reads the memorandum-related terms and returns calculated schedule rows. It does not represent a payment execution or loan account posting.
+Returns pipelined schedule rows based on an existing memorandum plan, preserving its scheduled principal and recalculating only the interest on the earliest principal-payment date.
 
+##### 1. Select the source schedule
+
+Read KRD_SCOR_ODEME_PLAN rows whose SENED_NO equals P_MEMORANDUM_ID. Determine the earliest principal-payment date through FIRST_VALUE(ANAPARA_ODE_TAR) OVER (ORDER BY ANAPARA_ODE_TAR). The inner query orders by principal payment date; consumers requiring guaranteed SQL result order should specify their own ORDER BY.
+
+##### 2. Recalculate first-date interest
+
+For each row whose ANAPARA_ODE_TAR equals that first date, use:
+
+`New interest = P_INT_AMOUNT + ROUND((NVL(ANAPARA_KALAN_TUTAR,0) + NVL(ANAPARA_T_TUTAR,0)) × DAY_COUNT_BASIS_NEW(GLBL.GETSYSDATE, first date, P_INT_CALC_TYPE) × P_INT_RATIO / 100, 2)`
+
+Every row sharing the first date receives this formula, not merely the first physical row. All other rows retain FAIZ_T_TUTAR unchanged. The original interest payment date FAIZ_ODE_TAR is selected but is not emitted as a separate output field.
+
+Example: first-date principal installment 200, remaining principal 800, annual rate 12%, day-count fraction 1/12 and existing interest input 5 produce new interest 15 and combined payment 215. Later rows retain their original scheduled interest. This assumes the stated fraction and is not an executed database result.
+
+##### 3. Output and effects
+
+PIPE ROW(SCHEDULE_RT) with MAIN_PAY_DATE, MAIN_AMOUNT, calculated/preserved INT_AMOUNT, memorandum ID as DOC_NO, REMAIN_MAIN_AMOUNT, and COMMON_AMOUNT = principal + interest. Both grace flags are NULL. NULL operands are not uniformly defaulted: a NULL P_INT_AMOUNT, for example, makes the recalculated interest NULL. An unmatched memorandum returns no rows, rather than raising a missing-record error. No direct DML, COMMIT, ROLLBACK or exception handler.
+
+**Source reference:** supplied Body lines 9694–9732.
 
 **Signature**
 
@@ -3274,16 +3370,16 @@ function get_schedule_from_memo(p_memorandum_id varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_memorandum_id` | IN | Supplied `p_memorandum_id` input (varchar2) |
-| `p_int_ratio` | IN | Supplied `p_int_ratio` input (number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_int_amount` | IN | Supplied `p_int_amount` input (number) |
+| `p_memorandum_id` | IN | Exact memorandum identifier matched to KRD_SCOR_ODEME_PLAN.SENED_NO |
+| `p_int_ratio` | IN | Rate percentage applied only to rows on the earliest principal-payment date |
+| `p_int_calc_type` | IN | Day-count convention for first-date interest |
+| `p_int_amount` | IN | Existing interest amount added to recalculated first-date interest |
 
-**Returns:** `SCHEDULE_TT` result; interpretation follows the documented purpose and source processing.
+**Returns:** Pipelined SCHEDULE_TT with principal, interest, combined amount, remaining principal and date; both grace flags NULL.
 
-**Dependencies:** `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_SCOR_ODEME_PLAN, GLBL.GETSYSDATE, GLBL_FAIZ.DAY_COUNT_BASIS_NEW, SCHEDULE_RT. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business validation; SQL and calculation exceptions propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -3296,8 +3392,81 @@ function get_schedule_from_memo(p_memorandum_id varchar2,
 
 **Description**
 
-Calculates a standard loan repayment schedule between the supplied start and maturity dates. It considers principal and interest payment dates, payment day, amount, overdue principal, grace periods, day-count convention, working-day handling and optional varying or stopped rates. The pipelined result contains the computed repayment rows without directly committing them as a loan payment plan.
+Generates a standard principal-amortization schedule, distributing principal across eligible payment dates and calculating interest using the configured rate intervals and day-count basis. The public spelling STANDART is preserved. The function returns rows without directly inserting a payment plan.
 
+##### 1. Required inputs and initialization
+
+The initial schedule date is LEAST(P_MAIN_PYMT_DATE,P_INT_PYMT_DATE); the first accrual starts at P_BEGIN_DATE. Remaining principal starts at P_OFFER_AMOUNT and the interest accumulator starts at NVL(P_REMAIN_INT_AMOUNT,0). Monetary calculations use two-decimal rounding for scheduled payments.
+
+Despite the default NULL on P_LOAN_FLOW_RATE_TAB, the implementation accesses element 1 and later COUNT without a fallback. A populated, suitable rate collection with valid payment periodicities is a practical prerequisite. The stop-rate collection is referenced through TABLE() in the day-count helper; no explicit validation or normalization of NULL collections occurs here.
+
+##### 2. Count repayment periods and set principal amount
+
+With P_WORK_DAYS = Y, initially shift the first calculation/payment boundary using NEXT_WORKING_DATE(date - 1). Obtain the total schedule count and principal count from GET_PLAN_MONTH_COUNT, clamping each to at least 1. The total count starts from the earlier payment date, while principal count starts from P_MAIN_PYMT_DATE.
+
+Use GET_GRACE_COUNT with the first flow-rate element's principal payment period. The initial regular principal amount is:
+
+`ROUND(GREATEST(P_OFFER_AMOUNT / (principal count - principal grace count), NVL(P_MIN_MAIN_PAY_AMOUNT,0)), 2)`
+
+There is no explicit positive-denominator validation. See [get-plan-month-count](#get-plan-month-count) for the inclusive iteration count used here.
+
+##### 3. Grace and payment-period classification
+
+The private IS_CONTAIN_GRACE helper initializes the output flag to N and derives a period index as (payment index - 1) / ABS(payment period) + 1. An index <= 0 or period -1 returns OUT with flag X (the first condition concerns the original payment index). A nonintegral derived index greater than one returns PERIOD with flag X. Otherwise the helper scans IN_LIST(pattern), matching a numeric identifier or a hyphen-delimited interval and returning GRACE with flag Y on a match. A regex test on the whole pattern determines the range branch for each token. No match returns NOT; caught errors return ERR. The period-index expression is initialized before the executable block, so division by zero at initialization is not covered by that local handler. GET_GRACE_COUNT counts GRACE and PERIOD results from index 1 through payment count minus one. The final index is deliberately excluded from that count.
+
+The principal and interest indexes remain zero until their respective starting dates are reached, then increment with each emitted schedule row. Principal is normally allocated only when the helper result is not GRACE, OUT or PERIOD. The interest branch uses the same classification with the interest periodicity. The flags returned by the helper distinguish actual grace (Y) from skipped payment periods or pre-start rows (X). The helper's ERR value is not among the three excluded codes.
+
+##### 4. Rate segments and split offers
+
+Initialize the current rate-segment index when the principal-payment index is at most one; advance it when the preceding payment date equals the current segment's end date and the principal index is greater than one. Exit the schedule loop if the segment index exceeds the collection count. Segment records provide begin/end dates, offer amount, rate and principal/interest periodicities.
+
+A nonzero segment OFFER_AMOUNT activates split-offer mode, which remains active thereafter. In nonsplit mode use the overall remaining principal as the segment amount. In split mode recompute the segment principal installment with the local CALC_FOR_MONTHS_AMOUNT:
+
+`ROUND(GREATEST(segment amount / CEIL((segment month count - grace argument) / ABS(principal period)), minimum principal amount), 2)`
+
+The helper returns zero when the principal period is not positive. The split branch passes P_MAIN_GRACE_PERIOD (a VARCHAR2 pattern) to a NUMBER grace argument, rather than the separately counted grace months. Implicit conversion and denominator errors are therefore possible for unsuitable patterns; no alternative interpretation is invented.
+
+At the final segment iteration, split-offer mode can force repayment of that segment's remaining principal. At the final overall iteration, force the date to maturity and principal amount to the total remaining amount.
+
+##### 5. Interest calculation across rate intervals
+
+For the current segment (and subsequent segments in split-offer mode), scan the rate collection. The current segment uses its remaining amount; later segments use their supplied offer amount. The contribution is:
+
+`Applicable principal × interval INT_RATIO / 100 × GET_FACTOR(segment start, segment end, convention)`
+
+The inner loop distinguishes: both accrual endpoints inside a rate interval; only the end inside; only the start inside; and a rate interval strictly within the accrual window. The start-inside test uses END_DATE - 1, while the end-inside test includes END_DATE. The first two cases stop the scan after processing the terminal interval. There is no explicit missing-rate error after a scan that never finds a terminal interval. Without split offers, the outer balance loop stops after its first iteration.
+
+The local GET_FACTOR constructs a distinct sorted set containing the calculation start/end dates and the boundaries of stop intervals that contain either endpoint. It creates adjacent segments using LEAD, excludes segments wholly contained in a configured stop interval, and sums GLBL_FAIZ.DAY_COUNT_BASIS_NEW over the remaining segments. It does not generally intersect every stop interval with the calculation window: a stop interval entirely inside the window can fail to contribute boundary points, and an interval containing an endpoint can contribute a boundary outside the original window. This is the actual helper, not a universal stop-period subtraction algorithm.
+
+##### 6. Interest grace and carry
+
+Add each contribution to the accumulator, which already includes remaining interest. On an eligible interest-payment row or the final overall row, round the accumulator to two decimals, assign it to INT_AMOUNT and reset the accumulator. When payment is skipped specifically because of GRACE and P_CALC_INT_IN_GRACE = N, reset accumulated interest to zero. Skipped OUT/PERIOD rows do not independently trigger that reset.
+
+##### 7. Balance limits and date advancement
+
+If the planned principal payment would exhaust the current segment, cap it at that segment's remaining principal and clear the grace flag. If it would exhaust total remaining principal, mark early exit. The local minimum-payment variable is initialized with NVL(...,0), so its IS NOT NULL gate is normally true even when the public minimum parameter is omitted.
+
+Assign the current calculation boundary as the row's payment date. Compute the next boundary from the original start payment date using ADD_MONTHS_FOR_LOAN and the increasing global payment index. Apply working-day adjustment when the source condition comparing segment index with segment month count, global index with total count, and early-exit state allows it. The first comparison literally uses TRANCHE_I != T_PAY_MONTHS, not the segment payment index. Subtract the allocated principal from overall and segment remaining balances.
+
+##### 8. Illustrative calculation
+
+Assume 900 principal, three eligible principal installments, one constant 12% rate segment, no grace, no stop intervals, no working-day shifts, and monthly day-count fractions of 1/12.
+
+| Installment | Principal | Interest | Combined | Remaining principal |
+|---|---:|---:|---:|---:|
+| 1 | 300 | 9 | 309 | 600 |
+| 2 | 300 | 6 | 306 | 300 |
+| 3 | 300 | 3 | 303 | 0 |
+
+Actual counts and dates depend on the date helpers; this example assumes exactly three eligible periods and is not a database test.
+
+##### 9. Output, inactive inputs and limitations
+
+Each iteration emits SCHEDULE_RT with MAIN_AMOUNT, MAIN_PAY_DATE, INT_AMOUNT, DOC_NO = STANDART, REMAIN_MAIN_AMOUNT, COMMON_AMOUNT and the two grace flags. Exit on early exhaustion, final global payment index or exhaustion of rate segments. P_OVD_MAIN_AMOUNT is copied into a local variable but does not participate in the active calculation; P_SPECIAL_DATES is not used in this implementation. Unlike the annuity function, the standard function has no explicit special-date payment override.
+
+No direct DML, COMMIT, ROLLBACK or local exception handler. This function assumes coherent dates, nonempty rate data and compatible payment periods; it does not independently prove that every possible input produces a complete or nonnegative plan.
+
+**Source reference:** Body lines 9806–10189; shared private grace/date-payment helpers lines 9733–9805.
 
 **Signature**
 
@@ -3327,29 +3496,29 @@ function get_standart_schedule(p_begin_date          date default glbl.getsysdat
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_begin_date` | IN | Supplied `p_begin_date` input (date) |
-| `p_main_pymt_date` | IN | Supplied `p_main_pymt_date` input (date) |
-| `p_int_pymt_date` | IN | Supplied `p_int_pymt_date` input (date) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (number) |
-| `p_end_date` | IN | Supplied `p_end_date` input (date) |
-| `p_offer_amount` | IN | Supplied `p_offer_amount` input (number) |
-| `p_ovd_main_amount` | IN | Supplied `p_ovd_main_amount` input (number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_main_grace_period` | IN | Supplied `p_main_grace_period` input (varchar2) |
-| `p_int_grace_period` | IN | Supplied `p_int_grace_period` input (varchar2) |
-| `p_remain_int_amount` | IN | Supplied `p_remain_int_amount` input (number) |
-| `p_min_main_pay_amount` | IN | Supplied `p_min_main_pay_amount` input (number) |
-| `p_calc_int_in_grace` | IN | Supplied `p_calc_int_in_grace` input (varchar2) |
-| `p_work_days` | IN | Supplied `p_work_days` input (varchar2) |
-| `p_loan_flow_rate_tab` | IN | Supplied `p_loan_flow_rate_tab` input (LOAN_FLOW_RATE_TAB) |
-| `p_loan_stop_rate_tab` | IN | Supplied `p_loan_stop_rate_tab` input (LOAN_STOP_RATE_TAB) |
-| `p_special_dates` | IN | Supplied `p_special_dates` input (loan_special_dates_tab) |
+| `p_begin_date` | IN | Starting date for accrual |
+| `p_main_pymt_date` | IN | First principal-payment date |
+| `p_int_pymt_date` | IN | First interest-payment date |
+| `p_pymt_day` | IN | Optional preferred day forwarded to date helpers |
+| `p_end_date` | IN | Final contractual payment boundary |
+| `p_offer_amount` | IN | Initial overall principal to schedule |
+| `p_ovd_main_amount` | IN | Declared overdue principal; assigned locally but unused by active calculations |
+| `p_int_calc_type` | IN | Day-count convention used in period counting and accrual |
+| `p_main_grace_period` | IN | Principal grace pattern used by private period helper |
+| `p_int_grace_period` | IN | Interest grace pattern used by private period helper |
+| `p_remain_int_amount` | IN | Initial accumulated interest; NULL becomes zero |
+| `p_min_main_pay_amount` | IN | Minimum regular principal installment; NULL becomes zero |
+| `p_calc_int_in_grace` | IN | N clears accumulated interest on actual interest grace rows |
+| `p_work_days` | IN | Y enables working-day adjustment |
+| `p_loan_flow_rate_tab` | IN | Rate/offer/period collection; nonempty valid collection required in practice |
+| `p_loan_stop_rate_tab` | IN | Stop intervals read by local day-count factor helper |
+| `p_special_dates` | IN | Declared special-date collection; not used in active standard algorithm |
 
-**Returns:** `SCHEDULE_TT` result; interpretation follows the documented purpose and source processing.
+**Returns:** Pipelined SCHEDULE_TT with standard principal/interest amounts, dates, remaining principal, total payments and grace flags.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GLBL_FAIZ.DAY_COUNT_BASIS_NEW, NEXT_WORKING_DATE, ITE, IN_LIST, SCHEDULE_RT, LOAN_FLOW_RATE_TAB, LOAN_STOP_RATE_TAB; [get_Plan_Month_Count](#get-plan-month-count), [add_months_for_loan](#add-months-for-loan). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit public validation; collection access, conversion, date arithmetic and zero-denominator failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -3362,8 +3531,113 @@ function get_standart_schedule(p_begin_date          date default glbl.getsysdat
 
 **Description**
 
-Calculates an annuity repayment schedule using the supplied loan dates, principal, interest settings and optional annuity constraints. It accounts for payment-day rules, grace periods, remaining amounts, working-day adjustments and optional mortgage, special-date or changing-rate inputs. The function returns schedule rows through a pipelined result rather than executing the resulting installments.
+Generates an annuity repayment schedule using an initial annuity formula followed by schedule simulation and, when needed, iterative adjustment. The final rows are buffered until an acceptance condition is met. The implementation includes rate intervals, grace periods, special payments, mortgage-specific first-period handling and fixed-principal rest schedules.
 
+##### 1. Initialize the rate estimate and iteration limit
+
+Access every element of P_LOAN_FLOW_RATE_TAB, initialize an associative-array entry keyed by the element's END_DATE and sum its INT_RATIO values. Compute R = sum of the rates / number of elements / 100. This is a simple arithmetic mean of the annual rate percentages, not a duration-weighted rate. A populated rate collection is required despite its NULL default; no zero-count or NULL-collection fallback is provided.
+
+The initial iteration limit is NVL(P_MAX_ITERATION,0). Change it to NVL(P_MAX_ITERATION,333) if multiple rate segments exist, either first-segment payment period is greater than one, either grace pattern differs from zero, first principal and interest dates differ, the average rate equals zero, or the stop-rate collection is nonempty. Mortgage mode Y sets the limit back to zero. A later acceptance branch can increase a zero limit to 333 when the final principal is nonpositive or final interest is negative.
+
+##### 2. Determine counts and initial annuity
+
+For each simulation, initialize accrual start at P_BEGIN_DATE, first calculation date at LEAST(principal start, interest start), remaining principal to P_OFFER_AMOUNT and accumulated interest to NVL(P_REMAIN_INT_AMOUNT,0). Initially apply NEXT_WORKING_DATE to the calculation date when P_WORK_DAYS = Y.
+
+Compute the overall period count N and the principal payment count through GET_PLAN_MONTH_COUNT, each with a lower bound of one; subtract the principal grace/period count from the latter to obtain G_PAY_MAIN_MONTHS. These counts are reused across retries.
+
+The local CALC_ANNUITY uses the following starting amount A: P_OFFER_AMOUNT minus P_REST_MAIN_PAY_AMOUNT × P_REST_MAIN_PAY_MONTHS when both rest inputs are positive; otherwise P_OFFER_AMOUNT.
+
+For R != 0:
+
+`Initial annuity = ROUND(A × (R / 12) / (1 - (1 + R / 12)^(-N)), 2)`
+
+For R = 0, use ROUND(A / N), with no second precision argument (integer rounding). Select the starting annuity in this order: explicit P_ANNUITY_AMOUNT, saved G_LAST_ANNUITY_AMOUNT, prior candidate G_ANNUITY_AMOUNT, then the formula.
+
+For example, A = 1,200, R = 0.12, N = 3 gives an initial annuity of approximately 408.03. This is the seed, not a guarantee of the final schedule under actual dates and configuration.
+
+##### 3. Grace, date progression and rate-segment selection
+
+The private IS_CONTAIN_GRACE helper initializes the output flag to N and derives a period index as (payment index - 1) / ABS(payment period) + 1. An index <= 0 or period -1 returns OUT with flag X (the first condition concerns the original payment index). A nonintegral derived index greater than one returns PERIOD with flag X. Otherwise the helper scans IN_LIST(pattern), matching a numeric identifier or a hyphen-delimited interval and returning GRACE with flag Y on a match. A regex test on the whole pattern determines the range branch for each token. No match returns NOT; caught errors return ERR. The period-index expression is initialized before the executable block, so division by zero at initialization is not covered by that local handler. GET_GRACE_COUNT counts GRACE and PERIOD results from index 1 through payment count minus one. The final index is deliberately excluded from that count.
+
+Initialize independent principal/interest indexes to zero and activate each at its respective first payment boundary. When the principal index is at most one, select the first rate segment; when the prior calculation date reaches or exceeds the current segment end and principal index is greater than one, advance the segment. Exit the simulation loop if the segment index exceeds the number of rate elements.
+
+The active annuity code explicitly initializes T_OFFER_AMOUNT to NULL at segment entry before testing for a nonzero segment amount, so L_IS_OFFER_NOT_SPLITTED remains true in the supplied path. It then assigns the remaining overall principal to the current segment. Do not infer the split-offer behavior of GET_STANDART_SCHEDULE merely from the presence of similar variables.
+
+##### 4. Period interest
+
+For each applicable rate segment, add the relevant principal multiplied by the segment rate / 100 and the local GET_FACTOR. Rate overlap handling has four cases: both accrual endpoints within the rate interval, end only within, start only within, and a rate interval strictly inside the accrual period. The start comparison ends at END_DATE - 1, while the end comparison includes END_DATE. Terminal matches stop the scan; an absent match does not independently raise an error in this loop. The outer balance loop exits when L_IS_OFFER_NOT_SPLITTED is true.
+
+The local GET_FACTOR constructs a distinct sorted set containing the calculation start/end dates and the boundaries of stop intervals that contain either endpoint. It creates adjacent segments using LEAD, excludes segments wholly contained in a configured stop interval, and sums GLBL_FAIZ.DAY_COUNT_BASIS_NEW over the remaining segments. It does not generally intersect every stop interval with the calculation window: a stop interval entirely inside the window can fail to contribute boundary points, and an interval containing an endpoint can contribute a boundary outside the original window. This is the actual helper, not a universal stop-period subtraction algorithm.
+
+If interest is payable or this is the final overall iteration, round accumulated interest to two decimals and reset the accumulator. For an actual grace interval with P_CALC_INT_IN_GRACE = N, discard accumulated interest. Other skipped periods can retain the accumulated amount.
+
+##### 5. Principal payment selection
+
+When principal is eligible (helper result not GRACE, OUT or PERIOD), calculate principal according to this precedence:
+
+| Branch | Principal amount |
+|---|---|
+| Mortgage Y, first iteration | GREATEST(chosen payment amount - mortgage first-period interest estimate, 0) |
+| Rest-schedule row within P_REST_MAIN_PAY_MONTHS and positive P_REST_MAIN_PAY_AMOUNT | Fixed P_REST_MAIN_PAY_AMOUNT |
+| Other eligible rows | GREATEST(chosen payment amount - payable interest, 0) |
+
+Chosen payment amount is COALESCE(first matching special-date PAY_AMOUNT, saved annuity for current rate END_DATE, working annuity). The private GET_PAY_AMOUNT scans the special-date collection in its given order and returns the first exact-date match. It does not select the nearest date or sum duplicates.
+
+For mortgage first-period handling, the special estimate uses the current principal plus NVL(P_OVD_MAIN_AMOUNT,0), the relevant rate and GET_FACTOR from the first day of the preceding calendar month to the first day of the current calculation month. The emitted INT_AMOUNT still follows the ordinary accrual accumulator; the mortgage estimate is used to derive principal.
+
+##### 6. Maturity and explicit annuity exhaustion
+
+At the last overall iteration, force calculation date to P_END_DATE and principal payment to all remaining principal, with principal grace flag N. The source also contains a segment-final payoff branch conditioned on split-offer mode, which is not reached under the current initialization described above.
+
+When P_ANNUITY_AMOUNT is supplied and the proposed payment exhausts remaining principal, cap principal at the remaining amount, set early-exit flag and clear principal grace. That branch adds remaining principal × T_INT_RATIO × GET_FACTOR to the interest accumulator without /100; it does not reassign the already-calculated payable interest in that branch. This is the literal source behavior, not a corrected formula.
+
+Set the current payment date, generate the next date from the original schedule start through ADD_MONTHS_FOR_LOAN and apply working-day adjustment under the configured conditions. Reduce the remaining overall and segment amounts. If overall remaining amount becomes negative, the implementation negates the entire principal payment rather than clamping or recalculating the remaining balance. These edge branches should be evaluated in runtime acceptance tests; no code changes are made here.
+
+##### 7. Buffer schedule rows and calculate the difference
+
+Append each simulated SCHEDULE_RT to a local collection; include principal, date, interest, remaining balance, combined amount and grace flags. The temporary DOC_NO field describes the iteration and working annuity. Do not pipe these rows during intermediate retries.
+
+At the end of a simulation, STABILIZE_ANNUITY calculates D = ROUND(last principal payment + last interest payment - working annuity, 2). Construct a candidate:
+
+`Candidate = GREATEST(ROUND(working annuity + D / G_PAY_MAIN_MONTHS, 2), 0)`
+
+A positive D records a lower candidate bound; a negative D records an upper candidate bound. Depending on which bounds exist and whether the candidate crosses the opposite bound, use the proposed candidate or a rounded midpoint. Clamp the updated annuity between zero and NVL(P_MAX_ANNUITY_AMOUNT,10000000000). This adjustment follows the source's bracket/midpoint logic; it is not a pure closed-form solver or unconditional bisection. The initial formula/explicit amount is not subject to that clamp before the first simulation.
+
+##### 8. Acceptance, retry and per-segment annuities
+
+The acceptance branches are evaluated in this order:
+
+| Condition | Diagnostic prefix / behavior |
+|---|---|
+| D within previous D ± 0.01 | DA=LD |
+| Explicit annuity supplied | Setted Annuity |
+| D between -0.01 and 0.01 | Diff between -0.01 and 0.01 |
+| Iteration count reaches current limit | Calc iteration ended, unless zero limit is expanded to 333 |
+| Both rest inputs positive | Rest Schedule |
+
+A limit-based or repeated-difference exit does not prove an exactly equal final installment. When an acceptance prefix is set, assign the adjusted annuity to the global candidate. In P_OWN_ANNUITY = Y mode, if the tracked segment end differs from P_END_DATE, store the annuity under that segment-end key and jump back to reset the global bounds before re-simulating. Keys are VARCHAR2(20) with implicit date conversion.
+
+Without acceptance, increment iteration count, save D and the updated annuity, and retry through the GOTO label. When upper and lower candidate bounds differ by exactly 0.01, retain the bound with smaller absolute recorded difference as G_LAST_ANNUITY_AMOUNT.
+
+Only the buffered rows of the accepted simulation are piped. Their DOC_NO contains acceptance diagnostics, iteration, simulated annuity and difference. The rows are not recomputed after the final STABILIZE_ANNUITY call unless a retry occurs.
+
+##### 9. Illustrative simple schedule
+
+Assume principal 1,200, three equal monthly day-count fractions, 12% annual rate, no grace, no special payments or overrides and a simulated annuity of 408.03.
+
+| Period | Interest | Principal | Combined | Remaining principal |
+|---|---:|---:|---:|---:|
+| 1 | 12.00 | 396.03 | 408.03 | 803.97 |
+| 2 | 8.04 | 399.99 | 408.03 | 403.98 |
+| 3 | 4.04 | 403.98 | 408.02 | 0.00 |
+
+The final combined amount differs by one cent because the last principal is forced to the remaining balance. This example assumes the stated period count and fractions; it does not constitute an Oracle execution test.
+
+##### 10. Transaction and validation boundaries
+
+The inner simulation block catches WHEN OTHERS and calls R with SQLERRM and DBMS_UTILITY.FORMAT_ERROR_BACKTRACE. Initial rate collection processing is outside that block. There is no direct DML, COMMIT or ROLLBACK. The algorithm relies on consistent dates, nonempty rate intervals, valid payment periodicities and nonzero relevant denominators. The iteration limit is a retry policy, not a guarantee that all supplied configurations produce a valid schedule.
+
+**Source reference:** Body lines 10190–10836; shared private helper lines 9733–9805.
 
 **Signature**
 
@@ -3399,35 +3673,35 @@ function get_annuity_schedule(p_begin_date      date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_begin_date` | IN | Supplied `p_begin_date` input (date) |
-| `p_main_pymt_date` | IN | Supplied `p_main_pymt_date` input (date) |
-| `p_int_pymt_date` | IN | Supplied `p_int_pymt_date` input (date) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (number) |
-| `p_end_date` | IN | Supplied `p_end_date` input (date) |
-| `p_offer_amount` | IN | Supplied `p_offer_amount` input (number) |
-| `p_ovd_main_amount` | IN | Supplied `p_ovd_main_amount` input (number) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_main_grace_period` | IN | Supplied `p_main_grace_period` input (varchar2) |
-| `p_int_grace_period` | IN | Supplied `p_int_grace_period` input (varchar2) |
-| `p_annuity_amount` | IN | Supplied `p_annuity_amount` input (number) |
-| `p_max_annuity_amount` | IN | Supplied `p_max_annuity_amount` input (number) |
-| `p_remain_int_amount` | IN | Supplied `p_remain_int_amount` input (number) |
-| `p_work_days` | IN | Supplied `p_work_days` input (varchar2) |
-| `p_own_annuity` | IN | Supplied `p_own_annuity` input (varchar2) |
-| `p_calc_int_in_grace` | IN | Supplied `p_calc_int_in_grace` input (varchar2) |
-| `p_is_mortgage` | IN | Supplied `p_is_mortgage` input (varchar2) |
-| `p_max_iteration` | IN | Supplied `p_max_iteration` input (number) |
-| `p_rest_main_pay_amount` | IN | Supplied `p_rest_main_pay_amount` input (number) |
-| `p_rest_main_pay_months` | IN | Supplied `p_rest_main_pay_months` input (number) |
-| `p_loan_flow_rate_tab` | IN | Supplied `p_loan_flow_rate_tab` input (LOAN_FLOW_RATE_TAB) |
-| `p_loan_stop_rate_tab` | IN | Supplied `p_loan_stop_rate_tab` input (LOAN_STOP_RATE_TAB) |
-| `p_special_dates` | IN | Supplied `p_special_dates` input (loan_special_dates_tab) |
+| `p_begin_date` | IN | Initial interest-accrual start date |
+| `p_main_pymt_date` | IN | First principal-payment boundary |
+| `p_int_pymt_date` | IN | First interest-payment boundary |
+| `p_pymt_day` | IN | Optional preferred payment day |
+| `p_end_date` | IN | Final maturity boundary |
+| `p_offer_amount` | IN | Initial principal amount |
+| `p_ovd_main_amount` | IN | Overdue principal added to mortgage first-period principal basis |
+| `p_int_calc_type` | IN | Day-count convention |
+| `p_main_grace_period` | IN | Principal grace pattern |
+| `p_int_grace_period` | IN | Interest grace pattern |
+| `p_annuity_amount` | IN | Explicit annuity overrides calculated seed and enables exhaustion branch |
+| `p_max_annuity_amount` | IN | Upper bound used in stabilization; not an initial-payment clamp |
+| `p_remain_int_amount` | IN | Initial interest accumulator |
+| `p_work_days` | IN | Y enables working-day date adjustment |
+| `p_own_annuity` | IN | Y enables segment-specific saved annuities and re-simulation |
+| `p_calc_int_in_grace` | IN | N clears accumulator on actual interest grace periods |
+| `p_is_mortgage` | IN | Y selects mortgage first-period principal calculation and initially sets iteration limit zero |
+| `p_max_iteration` | IN | Optional retry limit; complex configurations default to 333 |
+| `p_rest_main_pay_amount` | IN | Fixed principal payment for rest-schedule rows; also reduces formula principal when both rest inputs positive |
+| `p_rest_main_pay_months` | IN | Number of initial global iterations eligible for fixed rest principal |
+| `p_loan_flow_rate_tab` | IN | Required in practice: populated rate and periodicity collection |
+| `p_loan_stop_rate_tab` | IN | Stop intervals used in local day-count factor |
+| `p_special_dates` | IN | Exact-date payment overrides evaluated before saved/working annuity |
 
-**Returns:** `SCHEDULE_TT` result; interpretation follows the documented purpose and source processing.
+**Returns:** Pipelined SCHEDULE_TT from the accepted simulation, including diagnostic DOC_NO, amounts, date, remaining principal and grace flags.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GLBL_FAIZ.DAY_COUNT_BASIS_NEW, NEXT_WORKING_DATE, ITE, IN_LIST, DBMS_UTILITY, SCHEDULE_RT; [get_Plan_Month_Count](#get-plan-month-count), [add_months_for_loan](#add-months-for-loan), [get_standart_schedule](#get-standart-schedule). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** Inner simulation exceptions invoke R with error backtrace; initial collection/seed initialization and dependent failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
