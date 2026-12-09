@@ -173,7 +173,72 @@ procedure do_create_tranche(p_contract_no    varchar2 default null,
 
 **Description**
 
-Creates tranche and its repayment records. Loads KRD_ODEME_PLAN, tranche parameters and tranche type/term; checks configuration, creates base tranche values, generates schedule through loan_api.create_schedule and writes tranche master and payment-plan rows.
+Creates tranche master/history data and, when configuration requires it, creates or regenerates a tranche repayment plan. Immediate merge into an existing main tranche is a distinct path from independent or deferred-merge creation. This is the lower-level tranche mutation routine, not the OAPI transaction wrapper DO_CREATE_TRANCHE.
+
+##### 1. Contract and parameter resolution
+
+Assign G_LOAN_INFO from GET_LOAN_INFO(P_DOC_NO), which requires a uniquely matching tranche-enabled contract. Load one KRD_ODEME_PLAN record by document. Resolve one LOAN_TRANCHE_PARAMETERS record with FK_ID = contract COMBINATION_NO and TRANCHE_TYPE = P_TRANCHE_TYPE. Lookup failures invoke R. No explicit check for positive tranche amount, unique P_TX_FID or open contract is performed by this routine.
+
+The selected parameter row controls merge type, schedule creation, grace and term rules, payment day, overdue/interest creation rules and tranche rates.
+
+##### 2. Immediate merge into existing main tranche
+
+When MERGE_TYPE = TRANCHE, look for the document's existing self-linked tranche (TRANCHE_NO = MAIN_TRANCHE_NO). NO_DATA_FOUND is allowed; multiple or other lookup errors invoke R.
+
+If a destination exists, snapshot both its plan and tranche info using P_TX_FID. Call CREATE_TRANCHE_HISTORY with operation TRANCHE, mode I, principal delta P_TRANCHE_AMOUNT, interest delta NVL(P_INT_AMOUNT,0), other movement buckets zero and P_NULL_CALC_ACCESS = Y. This increases destination balances and can close relevant interest residuals.
+
+If that destination has WITH_PAYMENT_PLAN = Y, resolve the current status MAIN type. Save NVL(PAID_AMOUNT,0) and PAID_DATE from the MAIN row on its latest overall plan date, and obtain the latest overall date as schedule end. Determine the rate from NVL(destination INT_RATIO, contract FAIZ_ORAN), overridden to zero for ON_DUE_DAY posting.
+
+##### 3. Regenerate immediate-merge destination plan
+
+Calculate principal start through CALCULATE_DATE using END_DATE as the period token and P_DATE as input. Separately calculate interest start using NVL(parameter INT_CREATION_TYPE,'PYMT_DATE'). Both use the destination maturity/payment day. Call LOAN_API.CREATE_SCHEDULE with original schedule type/periods, P_DATE, these first-payment dates, saved schedule end, destination's original regular principal plus the new tranche amount, original destination interest as remaining interest, destination convention and stop intervals. Pass destination overdue principal only when contract IS_PEN_CALC_ON_INT = Y, otherwise zero.
+
+Delete destination rows on/after P_DATE for mapped MAIN and, only when INT_CALC_METHOD differs from BY_RANGE, mapped INT. Increase REMAIN_AMOUNT on all surviving destination rows by P_TRANCHE_AMOUNT. Insert generated MAIN rows from ODEME_PLAN_TMP; insert generated INT rows only for non-BY_RANGE contracts and when the rate (NULL treated as -1) is nonzero or principal plus interest is positive. No document filter is applied to these temporary SELECTs.
+
+Restore the saved principal paid amount and paid date on the MAIN row(s) at the destination's latest overall plan date; add that paid amount to PAYMENT_AMOUNT and explicitly set IS_CLOSED = N.
+
+##### 4. BY_RANGE interest invoice in immediate-merge path
+
+When the destination has a plan, INT_CALC_METHOD = BY_RANGE and P_INT_AMOUNT > 0, calculate invoice date from the configured INT_CREATION_TYPE using the new transaction date and destination grace/maturity/payment day. Increase a matching mapped INT plan row by the charge and reopen it; insert an open zero-paid INT row if none exists. Check for a same-date MAIN row by issuing a self-assignment UPDATE of PAYMENT_AMOUNT; if none exists, insert a zero-amount open MAIN row for that date.
+
+The direct range-charge invoice occurs inside the existing destination's payment-plan branch. It is not a separate journal posting.
+
+##### 5. Grace, term and merge association
+
+Set the new record's WITH_PAYMENT_PLAN to Y only when SCHEDULE_CREATION_TYPE = TRANCHE. Set grace end to GREATEST(CALCULATE_DATE(parameter GRACE_TYPE, P_DATE, P_DATE, loan maturity, payment day) - 1, P_DATE).
+
+| Configured term | Caller term requirement |
+|---|---|
+| MANUAL | P_TRACNHE_TERM required and must match uppercase M/D/Y followed by digits; replaces local configured term |
+| Other (including NULL) | Non-NULL caller term rejected |
+
+The term validation occurs after immediate-merge destination changes. The original argument, not the resolved configured term, is later written to TERM_TYPE.
+
+For non-NULL MERGE_TYPE, look up the self-linked main tranche again. If one exists and MERGE_TYPE = TRANCHE, retain its number and set MERGE_DATE = P_DATE. If one exists and the merge type is another configured token, clear the new record's MAIN_TRANCHE_NO and calculate its merge date using that token. If none exists, set MAIN_TRANCHE_NO = P_TX_FID (self-linked) without assigning a merge date. With NULL MERGE_TYPE, neither association nor merge date is assigned.
+
+Calculate tranche end through CALCULATE_DATE with the resolved term and END_DATE configuration mode. Its starting date is one month before the calculated PYMT_DATE, with the derived grace end, loan maturity and configured payment day forwarded.
+
+##### 6. Insert new tranche and initial history
+
+Use P_TX_FID both as TX_FID and as the new TRANCHE_NO. Store the original P_TRANCHE_AMOUNT in TRANCHE_AMOUNT. Initialize local regular principal to P_TRANCHE_AMOUNT and interest to NVL(P_INT_AMOUNT,0); if immediately merged into another tranche, set these two live amounts to zero. Insert LOAN_TRANCHE_INFO with the derived dates/association/flags, parameter rates and rules, contract convention and first-calculation offset zero. Other omitted fields depend on the schema.
+
+Insert LOAN_TRANCHE_OPERATION_HISTORY directly with operation TRANCHE and these local principal/interest amounts. This new-row history path does not call CREATE_TRANCHE_HISTORY. For MERGE_TYPE = TRANCHE, return immediately afterward, including when no earlier main tranche existed; the later independent schedule-generation branch is not reached.
+
+Illustration: an existing main tranche with principal 500 receives an immediate-merge draw of 200. Its principal becomes 700; the new tranche record retains original TRANCHE_AMOUNT 200 but its live MAIN_AMOUNT is zero. With no existing destination and non-NULL merge type, the first new record can instead become self-linked with live principal 200.
+
+##### 7. Independent initial schedule
+
+For non-immediate-merge creation with WITH_PAYMENT_PLAN = Y, calculate the initial PYMT_DATE and use it as both principal and interest start. Call LOAN_API.CREATE_SCHEDULE with the new tranche amount, derived maturity, contract day-count convention, original schedule type/periods, remaining interest zero, NO_ZERO return type and contract stop intervals.
+
+The local L_INT_RATIO is not assigned from the parameter or contract in this branch; ON_DUE_DAY explicitly sets it to zero, otherwise it remains NULL on the reachable independent path. The delegated generator determines how NULL is handled. The new master row stores parameter INT_RATIO independently of this schedule argument.
+
+Insert both mapped MAIN and INT plan rows from all ODEME_PLAN_TMP rows, using P_TX_FID as tranche number, zero paid amount, open status and generated remaining principal. The insert does not apply a separate zero-interest or BY_RANGE filter. When WITH_PAYMENT_PLAN = N, no initial plan is inserted here; later creation logic is separate.
+
+##### 8. Transaction and validation boundaries
+
+The method performs direct master/history/plan DML and delegates generation and metadata snapshots. There is no explicit journal request, COMMIT, ROLLBACK, final plan-control call or outer exception handler. The schedule generator's autonomous request log can survive caller rollback. Configuration rules and date calculations can fail after destination changes, so surrounding transaction handling is required. See [do_create_tranche](#do-create-tranche), [do_merge_tranche](#do-merge-tranche), [do_payment_plan_creation](#do-payment-plan-creation) and [delete_tranche](#delete-tranche) for related entry points.
+
+**Source reference:** current Body lines 3422–3972; Specification lines 139–145.
 
 **Signature**
 
@@ -191,19 +256,17 @@ procedure create_tranche(p_doc_no         in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_type` | IN | Tranche type supplied for creation. |
-| `p_tracnhe_term` | IN | Tranche term supplied for creation (spelling follows package specification). |
-| `p_tranche_amount` | IN | Requested tranche amount. |
-| `p_int_amount` | IN | Signed change to regular interest balance. |
-| `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
-| `p_date` | IN | Effective processing date (default: logical system date where declared). |
+| `p_doc_no` | IN | Exact tranche-enabled loan document |
+| `p_tranche_type` | IN | Configuration selector within the contract's COMBINATION_NO |
+| `p_tracnhe_term` | IN | Required M/D/Y numeric token only for MANUAL term; otherwise must be NULL; original argument stored in TERM_TYPE |
+| `p_tranche_amount` | IN | Original tranche amount; added to existing main tranche for immediate merge |
+| `p_int_amount` | IN | Initial interest amount (NULL becomes zero for live/history fields); positive BY_RANGE charge may create an invoice |
+| `p_tx_fid` | IN | Transaction identity and new tranche number; also links destination snapshots/history |
+| `p_date` | IN | Creation/history date and basis for grace, merge, maturity and schedule calculation |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_ODEME_PLAN, LOAN_TRANCHE_PARAMETERS, LOAN_TRANCHE_INFO, LOAN_TRANCHE_OPERATION_HISTORY, LOAN_TRANCHE_PAYMENT_PLAN, ODEME_PLAN_TMP, LOAN_API; [get_loan_info](#get-loan-info), [calculate_date](#calculate-date), [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 3421–3973.*
+**Errors:** Contract/schedule/parameter lookup failures, duplicate main tranche or incompatible manual-term argument invoke application errors; other DML and delegated failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-tranche-lifecycle)
 
@@ -1131,7 +1194,25 @@ Retrieves loans and calculates processing, payment, and overdue dates.
 
 **Description**
 
-Reads loan master details. Finds matching KRD_TEKLIF_DETAY row for document and returns %ROWTYPE; explicitly raises application error on lookup failure.
+Returns the complete contract record for a tranche-enabled loan. This is a lookup and eligibility gate, not a balance calculator or package-cache initializer by itself.
+
+##### 1. Contract selection
+
+SELECT * INTO a local KRD_TEKLIF_DETAY%ROWTYPE using SENED_NO = P_DOC_NO and WITH_TRANCHE_INFO_YN = Y. Exactly one row must match. The tranche-enable flag is an exact equality: NULL, N and any other value do not qualify.
+
+No KDATE, loan status, product, branch or balance filter is applied. An already closed loan with the tranche flag Y can therefore still be returned by this accessor. Explicit NULL document input does not act as a wildcard.
+
+##### 2. Return value and failure handling
+
+Return the local record unchanged, including the contract's configured rates, status, combination number and dates. The inner WHEN OTHERS catches lookup failures (including missing and duplicate records) and calls RAISE_APPLICATION_ERROR with code -20007 and GNI_MESSAGE.GET_MESSAGE('GNI_SYSTEM_KREDIT_TABLE_SEHV'). The original SQLERRM is not appended by the wrapper.
+
+A tranche-enabled document that resolves uniquely returns its contract row. The same document with flag N reaches the error handler. The localized error text depends on message configuration.
+
+##### 3. State and dependencies
+
+The function itself does not assign G_LOAN_INFO; callers such as CREATE_TRANCHE explicitly assign the returned row to that global. It does not load the schedule header. The separate private GET_LOAN_SCHE_INFO (Body lines 2677–2692) selects KRD_ODEME_PLAN by SENED_NO and uses the same error code/message key. Neither accessor performs DML or explicit COMMIT/ROLLBACK.
+
+**Source reference:** current LOAN_TRANCHE_API Body lines 2659–2675; Specification lines 114–115.
 
 **Signature**
 
@@ -1144,13 +1225,13 @@ function get_loan_info(p_doc_no in varchar2)
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
+| `p_doc_no` | IN | Exact document identifier; only contracts with WITH_TRANCHE_INFO_YN = Y qualify |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** KRD_TEKLIF_DETAY%ROWTYPE: complete matching tranche-enabled contract record.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** KRD_TEKLIF_DETAY, GNI_MESSAGE.GET_MESSAGE. See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 2658–2676.*
+**Errors:** Lookup failures invoke RAISE_APPLICATION_ERROR(-20007) with configured GNI_SYSTEM_KREDIT_TABLE_SEHV message. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-dates-and-loan-lookup)
 
@@ -1446,7 +1527,38 @@ procedure create_tranche_history(p_trn_date             in date,
 
 **Description**
 
-Snapshots or restores tranche records. LOGGING saves tranche master or payment-plan rows into associated _LOG tables linked to transaction. RESTORING reconstructs prior data from logs for document/tranche/table; validates operation mode and transaction ID.
+Captures and restores transaction-linked snapshots of tranche master data and tranche repayment plans. It supports two exact table selectors; restoration is a delete-and-insert operation, not an incremental undo.
+
+##### 1. Validate identity and dispatch
+
+Require P_TX_FID, P_DOC_NO and P_TRANCHE_NO all non-NULL, otherwise invoke R. The tranche selector is declared VARCHAR2 and compared directly against tranche-number columns; conversion behavior depends on their data type. For a recognized table, accept LOGGING or RESTORING; any other mode, including NULL, enters the error branch. An unsupported or NULL table name does not enter either table branch and is not explicitly rejected after the identity check.
+
+| Table selector | Snapshot table |
+|---|---|
+| LOAN_TRANCHE_PAYMENT_PLAN | LOAN_TRANCHE_PAYMENT_PLAN_LOG |
+| LOAN_TRANCHE_INFO | LOAN_TRANCHE_INFO_LOG |
+
+##### 2. LOGGING behavior
+
+INSERT INTO the corresponding log using SELECT P_TX_FID, D.* from the live table, filtered by exact DOC_NO and TRANCHE_NO. The transaction identifier becomes the leading log field used for restoration. The insert relies on positional compatibility between live and log table definitions. It does not check that a row was captured, clear existing snapshots or explicitly prevent repeated snapshots for the same FID.
+
+##### 3. RESTORING behavior
+
+First delete live rows using P_DOC_NO and P_TRANCHE_NO. Then insert explicit columns selected from the log where LOG_TX_FID = P_TX_FID and TRANCHE_NO = P_TRANCHE_NO. The log SELECT does not repeat the document filter. The document is copied from the logged record. No pre-delete snapshot existence, source uniqueness or row-count validation is performed.
+
+Example: if a tranche plan has changed from a 100 principal installment to 80, restoring a snapshot containing 100 deletes the current scoped plan and inserts the logged 100 row. If no matching snapshot exists, the method can delete the scoped plan without inserting replacement rows. This example assumes a valid snapshot and is not a runtime test.
+
+##### 4. Explicitly restored columns
+
+For the payment plan, restore DOC_NO, TRANCHE_NO, PLAN_DATE, ACC_TYPE, PAYMENT_AMOUNT, PAID_AMOUNT, IS_CLOSED, REMAIN_AMOUNT, PAID_DATE, OVERDUE_DATE, TRANSIT_DATE and SCHE_UPD_TYPE. FID and IS_GRACE_PAYMENT are not explicitly restored by this INSERT. Their post-insert values depend on the target schema and triggers.
+
+For tranche information, restore transaction date/FID, document, type/number/original amount, payment-plan flag, maturity and grace dates, overdue/schedule/interest creation rules, payment day, interest convention/rates, last calculation date and first-calculation offset; all ten principal/interest/transit/overdue/penalty/virtual balance columns; last access and interest-commission calculation dates, TERM_TYPE, MAIN_TRANCHE_NO and MERGE_DATE. This is the active 33-column list, not an assurance that every possible schema column is restored.
+
+##### 5. Transaction and recovery limits
+
+No explicit COMMIT, ROLLBACK, local exception handler or log deletion. Multiple LOGGING calls can accumulate records unless constrained by the schema. A restore failure after DELETE requires caller-side transaction handling. The helper neither validates operation history nor reverses journals or package-level residuals. See [do_delete_operation](#do-delete-operation) for the higher-level recovery path.
+
+**Source reference:** current Body lines 2970–3123; Specification lines 133–137.
 
 **Signature**
 
@@ -1462,17 +1574,15 @@ procedure table_log_operation(p_doc_no     in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number identifying the target loan. |
-| `p_tranche_no` | IN | Tranche identifier to select or update. |
-| `p_table_name` | IN | Tranche table selected for logging or restoring. |
-| `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
-| `p_oper_type` | IN | Operation category or operation identifier. |
+| `p_doc_no` | IN | Required document used in snapshot selection and live DELETE; not repeated in restoring log SELECT |
+| `p_tranche_no` | IN | Required tranche selector used for both live and log rows; declared VARCHAR2 |
+| `p_table_name` | IN | Exact LOAN_TRANCHE_PAYMENT_PLAN or LOAN_TRANCHE_INFO; other values have no explicit dispatch error |
+| `p_tx_fid` | IN | Required snapshot transaction identity; matches LOG_TX_FID on restore |
+| `p_oper_type` | IN | LOGGING captures rows; RESTORING deletes scoped live rows then inserts selected logged columns |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_TRANCHE_PAYMENT_PLAN_LOG, LOAN_TRANCHE_INFO, LOAN_TRANCHE_INFO_LOG, R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 2969–3124.*
+**Errors:** NULL required identity or unsupported mode for a recognized table invokes R; SQL errors propagate; absent snapshots are not explicitly rejected. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-history-and-reversal)
 
@@ -1483,7 +1593,32 @@ procedure table_log_operation(p_doc_no     in varchar2,
 
 **Description**
 
-Deletes transaction-associated tranche details. Short delete helper used within the recovery path; evaluate together with do_delete_operation and logging for full reversal effects.
+Physically deletes selected tranche records, transaction history and category rows. It is a short destructive helper, not a complete transaction reversal.
+
+##### 1. Deletion sequence and selectors
+
+Execute these four DELETE statements in order:
+
+| Sequence | Target | Exact filter |
+|---:|---|---|
+| 1 | LOAN_TRANCHE_PAYMENT_PLAN | TRANCHE_NO = P_TX_FID |
+| 2 | LOAN_TRANCHE_OPERATION_HISTORY | TX_FID = P_TX_FID |
+| 3 | LOAN_TRANCHE_INFO | TRANCHE_NO = P_TX_FID |
+| 4 | GAIA.LOAN_CATEGORY | OP_TX_FID = P_TX_FID |
+
+The identifier is both the tranche number used by CREATE_TRANCHE and an operation transaction FID. The history DELETE is transaction-scoped rather than tranche-scoped: it can remove history for other tranches associated with the same FID, such as an immediate-merge destination. The category DELETE likewise uses operation FID rather than document/tranche. No document/date predicate or row-count test appears.
+
+Example: for creation transaction 123, the first and third deletes target tranche 123, while the second targets every history row carrying TX_FID 123. If a separate main tranche has history with that transaction FID, that history row is also selected for deletion. No compensating balance movement is performed by this helper.
+
+##### 2. Input and effects
+
+No explicit NULL validation. NULL equality predicates normally match no rows. A nonexistent identifier may return normally after zero-row deletes. No snapshot restore, reversal posting, residual OPEN operation, separate balance update, contract validation or operation state change occurs here. The snapshot log tables are not directly deleted.
+
+##### 3. Recovery boundary
+
+No explicit COMMIT, ROLLBACK or exception handler. Constraint or other DML errors propagate, potentially after earlier statements have executed. Callers must establish the correct reversal sequence and transaction scope, particularly when a creation transaction also changed a preexisting tranche. Compare [table_log_operation](#table-log-operation), [create_tranche_history](#create-tranche-history) and [do_delete_operation](#do-delete-operation).
+
+**Source reference:** current Body lines 3974–3981; Specification line 147.
 
 **Signature**
 
@@ -1495,13 +1630,11 @@ procedure delete_tranche(p_tx_fid number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier used to associate the operation with its transaction history. |
+| `p_tx_fid` | IN | Creation/operation identifier; matched to tranche number, history transaction FID and category operation FID |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_PAYMENT_PLAN, LOAN_TRANCHE_OPERATION_HISTORY, LOAN_TRANCHE_INFO, GAIA.LOAN_CATEGORY. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
-
-*Source: supplied package body, lines 3973–3982.*
+**Errors:** No explicit business validation; DML and constraint failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-history-and-reversal)
 
@@ -1548,7 +1681,41 @@ Exposes APEX data and validates tranche repayment-plan consistency.
 
 **Description**
 
-Provides pipelined account/balance rows for APEX. Projects tranche balances into loan_api.g_loan_accounts_tab records, mapping account types by status; output is pipelined so SQL clients can consume table rows.
+Exposes the current session's tranche payment/account collection to SQL clients, including APEX KRD2204. It first returns the prepared allocation records and then supplements missing account types with tranche-balance-only records. It does not calculate a new payment allocation.
+
+##### 1. Package-state prerequisite
+
+The function has no parameters. It reads G_LOAN_ACCOUNTS, G_TRANCHE_NO and G_LOAN_INFO.LOAN_STATUS. All output logic is inside IF G_LOAN_ACCOUNTS IS NOT NULL. An atomically NULL collection produces no rows, even when a tranche has stored balances. An initialized empty collection can still enter the supplementary query.
+
+Iterate indexes 1 through COUNT. PIPE ROW for each prepared account when G_TRANCHE_NO is NULL or the record's TRANCHE_NO equals it. Original record values, including payment amounts, payment routing and balance, are preserved. The code assumes accessible consecutive collection indexes.
+
+##### 2. Supplement account types absent from the allocation
+
+Select LOAN_TRANCHE_INFO by exact TRANCHE_NO = G_TRANCHE_NO; there is no document predicate. UNPIVOT the ten columns into NORM account types:
+
+| Tranche columns | Account types |
+|---|---|
+| MAIN_AMOUNT, MAIN_TRS_AMOUNT | MAIN, MAIN_TRS |
+| INT_AMOUNT, INT_TRS_AMOUNT | INT, INT_TRS |
+| OVD_MAIN_AMOUNT, OVD_INT_AMOUNT | OVD_MAIN, OVD_INT |
+| OVD_CALC_INT_AMOUNT, TRS_CALC_INT_AMOUNT | OVD_CALC_INT, TRS_CALC_INT |
+| PEN_MAIN_AMOUNT, INT_VIRT_AMOUNT | PEN_MAIN, INT_VIRT |
+
+Oracle's default UNPIVOT excludes NULL values, not zeros. Map each resulting account type from NORM to G_LOAN_INFO.LOAN_STATUS via LOAN_API.GET_ACC_TYPE_BY_STATUS. Keep only mapped types NOT IN the prepared collection's account types for the selected tranche. A NULL account type in that exclusion subquery can suppress supplementary rows.
+
+When G_TRANCHE_NO is NULL, the first collection loop is unrestricted, but the supplementary exact-equality lookup normally returns no rows. The two output phases therefore have different NULL-selector semantics.
+
+##### 3. Construct supplemental output
+
+For each missing mapped account type, emit LOAN_API.G_LOAN_ACCOUNTS_REC_TYPE with BALANCE and PLAN_AMOUNT equal to the unpivoted stored amount, PYMT_AMOUNT = 0 and TRANCHE_NO = G_TRANCHE_NO. Set branch/customer/account coordinates, allocation type, partner indicator, payment routing and WITH_PAYMENT_PLAN to NULL. The displayed PLAN_AMOUNT in this branch is a balance copy, not an independently calculated due schedule amount.
+
+Illustration: if the prepared records contain MAIN for a selected NORM tranche and stored INT_AMOUNT is 15, the supplemental record for INT has balance 15, plan amount 15 and payment zero, assuming valid mapping and no other INT record. The original MAIN record is returned unchanged.
+
+##### 4. SQL consumption and effects
+
+The result is pipelined; a consumer can query TABLE(LOAN_TRANCHE_API.APEX_KRD2204_2_VIEW()). SQL callers requiring ordering should use ORDER BY. No direct DML, COMMIT, ROLLBACK or local exception handler. Mapping or collection errors can propagate. The private APEX_KRD2204_2_PIVOT_VIEW is a separate helper that reconstructs balance/payment fields and is not called by this public function.
+
+**Source reference:** current Body lines 2694–2764; Specification lines 117–118.
 
 **Signature**
 
@@ -1561,11 +1728,11 @@ FUNCTION apex_krd2204_2_view RETURN loan_api.g_loan_accounts_tab
 
 No parameters.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** Pipelined LOAN_API.G_LOAN_ACCOUNTS_TAB containing prepared records and eligible missing-type supplemental records.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Dependencies:** Session globals G_LOAN_ACCOUNTS, G_TRANCHE_NO, G_LOAN_INFO; LOAN_TRANCHE_INFO, LOAN_API.G_LOAN_ACCOUNTS_REC_TYPE, [LOAN_API.get_acc_type_by_status](../loan-api/api-reference.md#get-acc-type-by-status). See [Dependency register](dependencies.md).
 
-*Source: supplied package body, lines 2693–2765.*
+**Errors:** No explicit local business error; invalid collection indexes or delegated account-type mapping failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-integration-and-validation)
 
