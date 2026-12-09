@@ -856,8 +856,61 @@ procedure create_account(p_doc_no      in varchar2,
 
 **Description**
 
-Processes the release of collateral associated with the specified loan. It identifies linked customer accounts and applicable collateral types, including real estate, vehicles and other pledged asset records. The procedure updates the relevant collateral records to reflect the release process and uses the loan's account relationships to select the affected guarantees or assets.
+Releases eligible collateral linked to a loan, provided no other active loan relationship still requires the same collateral. For monetary collateral categories it creates an EOD accounting transaction; for personal guarantees it closes the relevant records without the journal branch. Deposit collateral additionally triggers an account-block release request.
 
+##### 1. Collateral selection and type normalization
+
+The cursor combines eight collateral sources through UNION ALL. It uses each source's FID, automatic-release flag, branch, accounting customer, amount, currency and closure date, with deposit-specific block and account identifiers.
+
+| Type | Source table | Amount | Currency |
+|---|---|---|---|
+| A1 | KRD_SCOR_REAL_ESTATE_C | NVL(BAZAR_DEYER,0) | BAZAR_CURR |
+| B1 | KRD_SCOR_AUTO_C | NVL(BAZAR_DEYER,0) | BAZAR_CURR |
+| D1 | KRD_SCOR_ESYA_C | NVL(BAZAR_DEYER,0) | NVL(CURRENCY_TEM,CURRENCY_BAZ) |
+| C1 | KRD_SCOR_EMANET_C | NVL(GIROVDAKI_MEBLEG,0) | CURRENCY |
+| B2 | KRD_SCOR_QARANT_C | NVL(MIKTAR,0) | CURRENCY |
+| E1 | KRD_SCOR_SEHMLER_C | NVL(BAZAR_DEYER_CEM,0) | 1 |
+| B3 | KRD_SKOR_GIROV_OTHER_C | NVL(TOTAL_PRICE,0) | CURRENCY |
+| YY | KRD_SCOR_ZAMIN_C | 0 | CURRENCY |
+
+Join the combined records to KRD_SCOR_TEMINAT_ALAKA_C by collateral FID. Require the relationship's SENED_NO to match the requested loan, NVL(source CLOSE_DATE, relationship CLOSED_DATE) to be NULL, and NVL(EOD_AUTO_OUT,'Y') = 'Y'. Although the join is written as LEFT JOIN, the document predicate requires a matching relationship.
+
+Resolve the collateral subaccount as MAX(CS_ACCOUNT.ACCOUNT_SUB) for the accounting customer, branch, currency and BANK_ACCOUNT equal to the collateral account configured in KRD_TEMINAT_TIP_PR (column ALC_HESAP_NO). The lookup does not explicitly exclude closed accounts or enforce a non-NULL result.
+
+##### 2. Shared collateral protection
+
+For each selected collateral FID, count relationships with a different SENED_NO and NULL CLOSED_DATE. Only a zero count enters the release branch. A collateral asset still linked to another open loan is left untouched by this routine, including the relationship to the requested document.
+
+For example, collateral linked to loans L1 and L2 is not released when processing L1 while L2's relationship remains open. If no other open relationship remains, the accounting and closure logic can proceed.
+
+##### 3. Accounting for non-YY collateral
+
+Resolve the EOD caller with GLBL_EOD.GETCALLERID('KRD_GIROV_CIKIS'), obtain a transaction FID from TRN_BROKER and register the operation using the collateral branch. SETTXDETAILS receives:
+
+| Field | Value |
+|---|---|
+| Debit branch / customer / subaccount | Collateral branch / MUX_CUSTOMER_NO / resolved TEM_EK_NO |
+| Credit branch / customer / subaccount | Same branch / 99490 / 9000 + collateral currency ID |
+| Currency | GLBL_CCY.TO_CCY_MB(currency ID) |
+| Foreign amount | Collateral amount |
+| Local amount | Collateral amount × GLBL_CCY.GET_CUR_RATE(converted currency) |
+| Book | KRTEM2 |
+
+Build a dynamic SELECT from DUAL for voucher creation, with OPTION_KOD_PR = 3, old amount/currency zero, state I, logical date, collateral type and release description. Call PA_API#.CREATE_J_WSQL and MM_ACCOUNTING#.POST_JOURNAL. Set transaction state CLOSED when the returned error number equals zero; otherwise set ERR. The supplied procedure does not stop or explicitly raise solely on a nonzero posting return code before proceeding to the record updates. The voucher definition determines the actual journal lines; the transaction summary is not an independently verified journal mapping.
+
+Type YY bypasses this entire accounting branch.
+
+##### 4. Close collateral and release deposit blocks
+
+Set CLOSE_DATE to the logical business date in the source table associated with the selected type, by collateral FID. For C1, also iterate open CS_ACCOUNT records with IBAN equal to the deposit collateral's ACCOUNT_NO. Call BLOKE_API.BLOKE_KOY_KALDIR with B_H_I = BI, the collateral amount, original BLOK_FID, current transaction FID, collateral reference and PH_API.GET_PARAMETER('LOAN_BLOCK'). The returned error number is not explicitly tested after this call.
+
+Finally update KRD_SCOR_TEMINAT_ALAKA_C.CLOSED_DATE for all rows matching TEM_FID, not just the requested document. No row-count checks are performed. The historical OAPI_LOAN collateral operation at the end of the branch is commented out and is not an active call.
+
+##### 5. Transaction and exception behavior
+
+The procedure directly updates collateral and relationship tables and delegates journal creation/posting and block release. It has no explicit COMMIT or ROLLBACK. Its per-collateral WHEN OTHERS handler invokes R with SQLERRM, document, collateral FID and type. No explicit loan-closure or zero-debt test is present inside this routine; the calling workflow must establish that release is appropriate. The behavior of delegated services and the error helper has not been runtime-tested.
+
+**Source reference:** supplied LOAN_API Body lines 6086–6353; Specification line 385.
 
 **Signature**
 
@@ -869,11 +922,11 @@ procedure do_loan_collateral_out(p_doc_no in varchar2);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
+| `p_doc_no` | IN | Loan document number used to select open collateral relationships and check sharing with other loans |
 
-**Dependencies:** `GLBL_EOD`, `TRN_BROKER`, `GLBL_CCY`, `PA_API#`, `MM_ACCOUNTING#` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_SCOR_TEMINAT_ALAKA_C, eight collateral source tables, KRD_TEMINAT_TIP_PR, CS_ACCOUNT, GLBL_EOD, TRN_BROKER, GLBL_CCY, PA_API#, MM_ACCOUNTING#, BLOKE_API, PH_API. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Per-collateral exceptions invoke R with document and collateral context; nonzero posting return marks ERR without an explicit stop in this wrapper. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1338,8 +1391,23 @@ function get_new_acc(p_branch_no       in number,
 
 **Description**
 
-Resolves the destination account type when a loan changes status. It looks up `LOAN_ACC_TYPE_MAPPING` using the original account type together with the source and target loan statuses, then returns the mapped account type. Missing or inconsistent mappings are reported because the transition cannot be resolved reliably.
+Resolves the account-type representation of the same logical account category across two loan statuses. The mapping comes from configuration rather than a hardcoded status-transition rule.
 
+##### 1. Mapping resolution
+
+Join LOAN_ACC_TYPE_MAPPING twice, as source F and target T, using equality of MAP_ACC_TYPE. Select T.ACC_TYPE where F.ACC_TYPE equals P_ACC_TYPE, F.MAP_LOAN_STATUS equals P_FROM_LOAN_STATUS and T.MAP_LOAN_STATUS equals P_TO_LOAN_STATUS. All comparisons are exact; no normalization or fallback is applied. The default source status is NORM.
+
+Exactly one mapping pair must match. Even a transition to the same status requires matching configuration. This is not a validator of whether a business status transition is permitted.
+
+##### 2. Illustrative mapping
+
+Assume the same MAP_ACC_TYPE has a NORM row with ACC_TYPE MAIN and a WOFF row with ACC_TYPE NPL_MAIN. Under that hypothetical configuration, GET_ACC_TYPE_BY_STATUS('MAIN','WOFF') returns NPL_MAIN. Reversing the source and target statuses with the appropriate source account type returns MAIN. The actual configured mapping rows determine all results.
+
+##### 3. Cache, access and errors
+
+The signature declares RESULT_CACHE. The query includes USE_NL and explicit INDEX hints for IDX_LOAN_ACC_TYPE_MAPPING on both aliases. Actual execution-plan selection and performance depend on the Oracle environment; no measured performance is claimed. NO_DATA_FOUND invokes a dedicated R message; duplicate rows and other failures invoke the generic mapping error with all three input values. No DML, COMMIT or ROLLBACK is performed.
+
+**Source reference:** Body lines 6355–6386; Specification lines 387–390.
 
 **Signature**
 
@@ -1354,15 +1422,15 @@ function get_acc_type_by_status(p_acc_type         varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_acc_type` | IN | Loan account type |
-| `p_to_loan_status` | IN | Supplied `p_to_loan_status` input (varchar2) |
-| `p_from_loan_status` | IN | Supplied `p_from_loan_status` input (varchar2) |
+| `p_acc_type` | IN | Existing account type in the source status |
+| `p_to_loan_status` | IN | Target loan status used to select the corresponding mapped account type |
+| `p_from_loan_status` | IN | Source loan status; defaults to NORM |
 
-**Returns:** `varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 target ACC_TYPE from the matching mapping pair.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_ACC_TYPE_MAPPING; [get_plan_error](#get-plan-error). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing mapping or other lookup failure invokes R; no fallback account type is returned explicitly. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounts-guarantees-and-closure)
 
@@ -1463,8 +1531,58 @@ procedure post_int_amount_to_plan(p_doc_no               in varchar2,
 
 **Description**
 
-Builds a payment allocation list for the specified loan, operation type and requested payment amount. It identifies the eligible loan accounts, their balances and payment-plan information, then distributes the amount according to account and allocation configuration. Negative requested payments or amounts exceeding the available eligible balance are rejected; the outputs include the populated account allocation list and any applicable schedule-update indicator.
+Builds an ordered collection of eligible loan accounts and allocates a requested payment in up to two passes. It returns both account-level payment amounts and an indicator of whether principal payments exceed the due principal schedule. This procedure prepares allocation data; it does not debit the payment account or execute a journal.
 
+##### 1. Requested amount and eligible account selection
+
+Initialize the working requested amount to NVL(P_PYM_AMOUNT,0), the output collection to empty and the schedule-update flag to N. A negative amount invokes R; zero is accepted for debt-information retrieval.
+
+Join CS_ACCOUNT to KRD_TEKLIF_DETAY and KRD_TESIS by loan document, and outer-join LOAN_ACC_TYPES_PR and KRD_PYM_ORDER by account type, with payment-order TYPE_ID matching the contract PYM_ORDER_TYPE. A candidate must belong to P_DOC_NO, have a nonzero absolute account balance, have P_OPER_TYPE present in IN_LIST(ALLOCATION_OPER_TYPE), and have NVL(ALLOCATION_TYPE,'X') different from NONE.
+
+Calculate the balance as ABS(NVL(DAILY_CREDIT,0) - NVL(DAILY_DEBIT,0) + NVL(CREDIT,0) - NVL(DEBIT,0)). Sort by KRD_PYM_ORDER.ORDER_NO; no tie-breaker is specified. IS_PAYABLE is used in the projected account-type validation, rather than as an unconditional selection filter: for payable/default-payable rows a missing account-type or order configuration yields a NULL projected type and invokes R.
+
+##### 2. Resolve payment-account routing
+
+When IS_PARTNER_PYMT_YN = Y, take payment branch, customer and subaccount from KRD_TESIS.PARTNER_BRANCH_NO, PARTNER_CUSTOMER_NO and PARTNER_PAYMENT_ACC. Otherwise use ODENIS_SUBE_KOD, ODENIS_MUSTERI_NO and ODENIS_HESAP_NO. All three resolved values must be non-NULL.
+
+Create an account record with its identity, current balance, allocation type and routing information; initialize PLAN_AMOUNT to NULL and PYMT_AMOUNT to zero. Although HAS_PAYMENT_PLAN_YN is selected in the cursor, the record constructor does not explicitly assign WITH_PAYMENT_PLAN or TRANCHE_NO. The standard allocation routine is distinct from the tranche allocator.
+
+##### 3. Two-pass allocation algorithm
+
+For each pass, process all collection elements in the configured order.
+
+| Pass | BY_SCHEDULE account capacity | Other account capacity |
+|---|---|---|
+| 1 | GET_PLAN_PAYMENT_AMOUNT(document, account type), using its default logical date; also populate PLAN_AMOUNT | Account balance minus amount already assigned |
+| 2 | Account balance minus amount already assigned | Account balance minus amount already assigned |
+
+For a positive capacity B, set the candidate assignment to the lesser of the current remaining request R and B. The implementation then subtracts B (not the assignment) from R. Add the assignment to the account record only when it is positive. This can leave R negative after the request is exhausted; later nonpositive assignments are ignored. The outer pass loop exits after the current pass when R <= 0.
+
+The first pass is not exclusively schedule-based: non-BY_SCHEDULE types can receive their full outstanding balance in payment-priority order. A zero request still traverses the first pass and can populate schedule information without positive allocations.
+
+##### 4. Allocation validation and plan-update indicator
+
+After each positive assignment, reject a cumulative payment on that record greater than its account balance. For account type MAIN or NPL_MAIN, compare its cumulative allocated amount to GET_PLAN_PAYMENT_AMOUNT; when strictly greater, set the flag to Y. Equality does not require a schedule update through this test. The flag is not reset to N later in the loop.
+
+There is no final assertion that the full requested amount has been allocated and no OUT parameter for the unallocated remainder. In particular, a request larger than all available balances can return a partial allocation rather than raise solely because a remainder exists. Downstream validation must handle that situation. This distinction is important when a caller passes the original requested amount along with the generated list.
+
+##### 5. Illustrative payment allocation
+
+Assume priority order INT then MAIN, both BY_SCHEDULE, with interest balance/due of 30 and principal balance 500/due 100.
+
+| Requested amount | INT allocated | MAIN allocated | Schedule-update flag |
+|---:|---:|---:|---|
+| 80 | 30 | 50 | N |
+| 130 | 30 | 100 | N |
+| 200 | 30 | 170 | Y |
+
+For 200, pass 1 assigns 130 in total and pass 2 assigns the remaining 70 to principal. A request of 600 can allocate at most 530 under these assumptions; this procedure does not explicitly reject the remaining 70 at exit. These examples assume valid unique account configuration and no concurrent balance changes.
+
+##### 6. Return and side effects
+
+Return the entire constructed collection, including eligible records with zero payments, through P_PAYMENT_LIST and the Y/N indicator through P_HAS_SCHEDULE_UPD_TYPE. No direct DML, journal posting, COMMIT or ROLLBACK occurs. No local exception handler is present. See [add_payment_details](#add-payment-details) for enrichment of explicitly supplied amounts and [do_Auto_Payment](#do-auto-payment) for the execution workflow.
+
+**Source reference:** Body lines 6388–6536; Specification lines 392–396.
 
 **Signature**
 
@@ -1481,14 +1599,14 @@ procedure generate_allocated_payment_list(p_doc_no                in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_oper_type` | IN | Operation type selector |
-| `p_pym_amount` | IN | Supplied `p_pym_amount` input (number) |
-| `p_has_schedule_upd_type` | OUT | varchar2 value populated by the operation |
-| `p_payment_list` | OUT | loan_api.g_loan_accounts_tab value populated by the operation |
+| `p_oper_type` | IN | Operation code used to filter configured ALLOCATION_OPER_TYPE lists |
+| `p_pym_amount` | IN | Requested payment; NULL is treated as zero; negative amounts rejected |
+| `p_has_schedule_upd_type` | OUT | Y if a positive MAIN/NPL_MAIN allocation exceeds its due plan amount; otherwise N |
+| `p_payment_list` | OUT | Ordered account collection including balances, allocation amounts and payment-account routing |
 
-**Dependencies:** `P`, `O` · [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, LOAN_ACC_TYPES_PR, KRD_PYM_ORDER, KRD_TEKLIF_DETAY, KRD_TESIS, IN_LIST; [get_plan_payment_amount](#get-plan-payment-amount). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing required configuration or payment-account coordinates, negative request or per-record payment greater than balance invokes R; no final full-allocation check. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -1501,8 +1619,39 @@ procedure generate_allocated_payment_list(p_doc_no                in varchar2,
 
 **Description**
 
-Completes an existing payment allocation list with the information needed to execute the payment. For the specified loan it resolves payment destination accounts, account types, balances and related schedule details, then updates the supplied collection in place. The procedure also returns whether payment-plan schedule-update behavior applies to the assembled allocation.
+Enriches and validates an explicitly supplied collection of loan-account payments. Unlike GENERATE_ALLOCATED_PAYMENT_LIST, it preserves the caller's requested per-row payment amounts rather than distributing a total according to payment priority.
 
+##### 1. Resolve each requested account
+
+Iterate the supplied P_PAYMENT_LIST from 1 to COUNT when it is nonempty. For each element, select exactly one matching CS_ACCOUNT row by P_DOC_NO and the element's ACC_TYPE, joined to the contract and facility by document. Outer-join KRD_PYM_ORDER by ACC_TYPE and the contract's PYM_ORDER_TYPE. The query does not use the input branch/customer/subaccount or tranche number to distinguish the loan account. A missing, duplicate or otherwise failed lookup invokes R with the account type, requested amount and SQLERRM.
+
+Refresh the loan account's branch, customer, subaccount, absolute net balance, allocation type and partner indicator. Compute PLAN_AMOUNT with GET_PLAN_PAYMENT_AMOUNT using the document and account type (default date). Preserve the input payment amount through NVL(amount,0), and carry its TRANCHE_NO and WITH_PAYMENT_PLAN fields into the output record. These preserved fields do not change the standard account or plan lookup predicates.
+
+##### 2. Resolve the source payment account
+
+For IS_PARTNER_PYMT_YN = Y use the facility's partner payment branch/customer/subaccount, overriding any caller-supplied coordinates. Otherwise prefer each non-NULL input payment coordinate individually, falling back to the corresponding facility ODENIS_* field. The resulting three coordinates must all be non-NULL. This routine checks their presence, not the source account's available balance or the existence of the combined coordinate tuple.
+
+##### 3. Validate and determine plan-update requirement
+
+Apply the following checks in order:
+
+| Condition | Action |
+|---|---|
+| ALLOCATION_TYPE is NULL | Invoke R; payment-order parameter absent |
+| PYMT_AMOUNT <= 0 | Invoke R; zero or negative payment |
+| PYMT_AMOUNT > BALANCE | Invoke R; exceeds current account balance |
+| Any payment coordinate is NULL | Invoke R; incomplete payment routing |
+| MAIN/NPL_MAIN and PYMT_AMOUNT > PLAN_AMOUNT | Set schedule-update flag Y |
+
+The method checks each input element independently; it does not combine duplicate account types or validate the sum of duplicate requested amounts against a single account balance. It has no operation-type input and does not apply the allocation-operation filter used by the generator. A non-NULL allocation type NONE is not explicitly rejected here.
+
+For example, a MAIN payment of 120 against balance 500 and due plan amount 100 passes these amount checks and sets Y. A payment of 501 fails the balance check; a payment of 100 leaves N if no other row requires an update.
+
+##### 4. Rebuild the output collection
+
+Append each enriched record to a new collection in the input order. At normal completion, replace P_PAYMENT_LIST with the rebuilt collection and return the schedule-update flag, initially N. An initialized empty input produces an empty output and N. An atomically NULL collection is not explicitly initialized before its COUNT access. No additional allocation, rounding, direct DML, COMMIT or ROLLBACK occurs.
+
+**Source reference:** Body lines 6538–6642; Specification lines 398–400.
 
 **Signature**
 
@@ -1517,12 +1666,12 @@ procedure add_payment_details(p_doc_no                in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_has_schedule_upd_type` | OUT | varchar2 value populated by the operation |
-| `p_payment_list` | IN OUT | loan_api.g_loan_accounts_tab value populated by the operation |
+| `p_has_schedule_upd_type` | OUT | Y if any validated MAIN/NPL_MAIN payment exceeds its due plan amount; otherwise N |
+| `p_payment_list` | IN OUT | Input explicit account payments; replaced by enriched, validated records in the original order |
 
-**Dependencies:** `O` · [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, KRD_PYM_ORDER, KRD_TEKLIF_DETAY, KRD_TESIS; [get_plan_payment_amount](#get-plan-payment-amount), [generate_allocated_payment_list](#generate-allocated-payment-list). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Account lookup failure, missing allocation type, nonpositive/excessive payment or incomplete payment-account coordinates invokes R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -1535,11 +1684,111 @@ procedure add_payment_details(p_doc_no                in varchar2,
 
 **Description**
 
-Executes automatic loan collections within the selected processing range, optionally restricting the batch to one loan document. Processing covers the `LP_PAYMENT` and `PAYMENT` operation paths and can use different payment passes depending on automatic-payment configuration and the optional test parameter.
+Executes automatic loan collections using the logical business date, configured payment operations and payment-account balances. It coordinates candidate prioritization, allocation, KRD2204 operation preparation, plan updating, validation, execution and batch-error handling for ordinary and tranche-based loans.
 
-The loan-selection cursors consider active contracts with automatic payment enabled and a linked payment account with available funds. They exclude configured EOD exceptions, legal-proceeding cases, product `50001` and payment accounts marked with the `NB` account feature. Branch limits, the document filter and applicable payment-operation settings further narrow the eligible records.
+##### 1. Processing date, operation families and batch scope
 
-For each selected loan, the procedure calculates the collectible amount through `get_loan_amount`, using the scheduled `DUE` or outstanding `DEBT` amount as appropriate. Written-off loans can be processed using `WOFF_PAYMENT`. The candidates are handled using overdue-day, amount and next-payment-date ordering. Before an individual payment is applied, the linked payment account's balance is refreshed because multiple loan contracts may draw from the same account; the procedure then performs the appropriate allocation and payment steps.
+Capture GLBL.GETSYSDATE once in L_SYSDATE. Iterate the operation values returned by IN_LIST('LP_PAYMENT,PAYMENT'). For each outer operation, call GNI_UTILITY.DELETE_BATCH_ERROR with the logical date, outer operation code, P_MIN_ID as branch and NULL object ID. The error-deletion call is not scoped to P_DOC_NO even when an individual document is supplied.
+
+Within each operation family, perform passes I = 1 and 2 unless restricted by P_TEST_PARAM:
+
+| Test parameter | Passes |
+|---|---|
+| NULL | Both |
+| 1 | First only |
+| 2 | Second only |
+| Other value | Neither |
+
+The final batch-error check still runs for the outer operation even if neither pass is executed. P_TEST_PARAM selects passes; it is not a dry-run flag, and selected passes perform real operations.
+
+##### 2. Contract and payment-account eligibility
+
+Join KRD_TEKLIF_DETAY to KRD_TESIS by SENED_NO and to the payment-account CS_ACCOUNT row using the facility's ODENIS_SUBE_KOD, ODENIS_MUSTERI_NO and ODENIS_HESAP_NO. Require:
+
+- Contract KDATE IS NULL; automatic-payment flag NVL(OTOMATIK_EH,'H') = E.
+- LOAN_STATUS differs from LEGAL_PROC; product URUN_KOD not in (50001).
+- AUTO_PAYMENT_TYPE >= current pass number.
+- No EOD_PROGRAMS_EXCEPTION for the contract branch, customer and main account with NVL(OPER_TABLE,'LA') = LA.
+- A non-NULL facility payment subaccount, branch between NVL(P_MIN_ID,0) and NVL(P_MAX_ID,999999), and document matching NVL(P_DOC_NO,SENED_NO).
+- Positive absolute net payment-account balance, including daily movements, and INSTR(UPPER(ACCOUNT_FEATURE),'NB') = 0.
+
+The account-selection test uses the absolute balance, not the later REAL_BALANCE result. There is no explicit payment-account closure predicate. NULL product, status or account feature values can fail the corresponding SQL predicates. Eligibility is evaluated again for each pass by its own cursor.
+
+##### 3. Resolve the operation code and debt target
+
+When the outer operation is PAYMENT, map WOFF loans to WOFF_PAYMENT and all other selected statuses to PAYMENT. For LP_PAYMENT, retain LP_PAYMENT.
+
+GET_LOAN_AMOUNT receives the selected document, logical date, resolved operation code and the following mode:
+
+| Pass | Configured AUTO_PAYMENT_TYPE | Amount mode | Purpose |
+|---|---|---|---|
+| 1 | 1 or 2 | DUE | Scheduled/collectible amount |
+| 2 | 2 | DEBT | Outstanding eligible debt for off-plan collection |
+
+The cursor actually permits any AUTO_PAYMENT_TYPE >= pass number; the table describes the supported normal configurations. For type 2 in pass 2, separately calculate DUE without an operation filter for sorting. Only records with the operation-filtered PLAN_AMOUNT > 0 continue.
+
+##### 4. Payment prioritization
+
+Calculate overdue days as the greater of NVL(logical date - GET_OVD_DATE(document,'OVD_MAIN',logical date),0) and the corresponding OVD_INT expression. Obtain NEXT_PLAN_DATE as MIN(PLAN_DATE) on or after the logical date from the standard LOAN_PAYMENT_PLAN, without account-type or closed-row restriction.
+
+Order candidates by:
+1. Overdue days descending.
+2. NVL(DUE_PLAN_AMOUNT,PLAN_AMOUNT) descending.
+3. NEXT_PLAN_DATE ascending.
+
+This prioritizes overdue duration first, then the selected debt measure, then the next schedule date. There is no additional document tie-breaker. The next-date query is also used for tranche candidates; it does not read the tranche schedule directly.
+
+##### 5. Recheck funds and calculate requested payment
+
+Before processing each selected loan, clear the local tranche collection, initialize a fresh loan-account collection and reset the schedule-update flag. Refresh the facility payment account through GLBL_BAKIYE.REAL_BALANCE. This is necessary because multiple loans may share the same payment account and earlier collections may change its available funds.
+
+For the outer LP_PAYMENT operation, multiply the returned available amount by GLBL_CCY.GET_CUR_RATE using the contract currency ID. The procedure does not explicitly round that conversion here. No such multiplication occurs in the PAYMENT family.
+
+For AUTO_PAYMENT_TYPE = 1 or any first-pass candidate, requested amount = LEAST(NVL(PLAN_AMOUNT,0),NVL(available balance,0)). For type 2 in pass 2, requested amount = NVL(available balance,0). Otherwise invoke R for an invalid automatic-payment type. Note that pass 1 enters the first branch regardless of a higher type value.
+
+Pass 2 does not cap the requested amount at the calculated DEBT amount. The allocation result and downstream KRD2204 validation must be distinguished from this requested amount. Only a strictly positive request enters transaction creation; zero and negative values skip it.
+
+##### 6. Allocate by standard or tranche processing
+
+Obtain a transaction FID through TRN_BROKER.GET_ID. For WITH_TRANCHE_INFO_YN = Y, invoke LOAN_TRANCHE_API.DO_TRANCHE_OPERATION with PROCESS = ALLOCATE, the resolved operation, transaction/document, requested amount, configured schedule-update type and NULL tranche selector. Receive the allocation collection, tranche collection and schedule-update flag.
+
+Otherwise invoke GENERATE_ALLOCATED_PAYMENT_LIST with the document, operation and requested amount. That routine allocates by configured order in up to two passes and returns account records and a schedule-update indicator; it does not itself post accounting entries.
+
+Illustration: a type-2 loan with 130 due and 530 total eligible debt, against available funds of 200, can request 130 in pass 1. If 70 remains when its payment account is refreshed in pass 2, it requests another 70. Actual allocation and posting depend on configuration and validation. These are illustrative figures, not an executed EOD test.
+
+##### 7. Create the KRD2204 operation header
+
+Call APEX_KRD2204_0_API_P.INS_KRD2204_0 using the transaction FID, operation code, document and memorandum, allocation type 1, requested amount, commission amount 0, state I and IS_EOD_TRN = Y. Pass HAS_SCHEDULE_UPD_TYPE as returned by the allocator, and use the loan's SCHEDULE_UPDATE_TYPE only when the flag equals Y; otherwise pass 0.
+
+Read the generated header FID from APEX_KRD2204_0_COLL_P.G_NEW_FID. This parent FID connects the following account and tranche detail records to the same operation.
+
+##### 8. Persist account and tranche allocation details
+
+For each element of the returned account collection, call APEX_KRD2204_2_API_P.INS_KRD2204_2 with the header FID, transaction, document, state I, account type, loan-account branch/customer/subaccount, balance, allocated amount, payment-account coordinates, plan amount and tranche number. The loop does not explicitly omit records whose allocation equals zero.
+
+When the tranche flag is Y and the tranche collection is non-NULL, insert each tranche detail using APEX_KRD2204_7_API_P.INS_KRD2204_7, passing its tranche number, transaction amount and schedule-update indicator along with the shared header and transaction context.
+
+##### 9. Update plan and execute the transaction
+
+Set KRD2204_0_API.G_CALLER = SS, G_TXFID to the transaction FID and G_FID to the generated header FID.
+
+For WITH_TRANCHE_INFO_YN = N, explicitly call KRD2204_0_API.UPDATE_PAYMENT_PLAN with the operation, document, requested amount and schedule-update mode selected from the returned flag. The allocation branch treats any value other than Y as standard, but this explicit plan-update branch requires exactly N.
+
+Next call KRD2204_0_API.JUSTDOIT(transaction FID,'VALIDATE'), then JUSTDOIT again with the FID and additional-information collection containing EOD_SOD = P_EOD_SOD. The procedure does not independently validate P_EOD_SOD or use it to choose a separate candidate date or pass. It forwards that marker to the execution workflow; detailed journal and plan effects belong to KRD2204 and the tranche package.
+
+##### 10. Commit, rollback and batch error lifecycle
+
+The per-candidate block executes COMMIT after the positive-payment branch, including candidates whose refreshed funds cause payment to be skipped. On WHEN OTHERS, execute ROLLBACK and call GNI_UTILITY.LOG_BATCH_ERROR with local transaction FID, logical date, outer operation code, P_MIN_ID, document and SQLERRM. The local transaction FID is assigned only on a positive request and is not explicitly reset at the start of each candidate; an early exception may therefore be logged with NULL or a previous FID.
+
+If the error logger returns normally, iteration can continue. Candidate-query evaluation and outer setup/check calls are outside the per-candidate exception block. At the end of both passes for each outer operation, call GNI_UTILITY.HAS_BATCH_ERROR with the logical date, outer operation, P_MIN_ID and P_DOC_NO. Its exact reporting or raising behavior depends on the external utility. Previously committed candidates are not rolled back by a later candidate's failure.
+
+##### 11. Execution summary and limitations
+
+The normal sequence is operation-family setup → due pass → optional debt pass → select/prioritize loan → refresh available funds → allocate → create KRD2204 header/details → update standard plan when applicable → validate → execute → commit, with per-candidate rollback/logging on exception and final batch-error checking per operation.
+
+The supplied implementation establishes orchestration, selection and transaction boundaries but does not prove that every delegated payment amount is posted successfully or that an over-request is accepted. Runtime tests require actual loan, account, allocation and KRD2204 configurations. No external service implementation or production result is inferred.
+
+**Source reference:** supplied LOAN_API Body lines 6644–6929; Specification lines 402–412.
 
 **Signature**
 
@@ -1555,15 +1804,15 @@ Procedure do_Auto_Payment(p_min_id     number default null,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_min_id` | IN | Supplied `p_min_id` input (number) |
-| `p_max_id` | IN | Supplied `p_max_id` input (number) |
-| `p_doc_no` | IN | Loan document identifier |
-| `p_eod_sod` | IN | EOD/SOD processing selector |
-| `p_test_param` | IN | Supplied `p_test_param` input (number) |
+| `p_min_id` | IN | Inclusive lower branch filter; NULL defaults to 0 in candidate selection; also passed as batch-error branch |
+| `p_max_id` | IN | Inclusive upper branch filter; NULL defaults to 999999 |
+| `p_doc_no` | IN | Optional loan document restricting candidate selection and final error check |
+| `p_eod_sod` | IN | Processing marker (normally E or S), forwarded as additional history information; logical date is GLBL.GETSYSDATE |
+| `p_test_param` | IN | NULL runs both passes; 1/2 selects one pass; other values skip both; not dry-run |
 
-**Dependencies:** `GNI_UTILITY`, `GLBL_BAKIYE`, `GLBL_CCY`, `LOAN_TRANCHE_API`, `APEX_KRD2204_0_API_P` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, KRD_TESIS, CS_ACCOUNT, EOD_PROGRAMS_EXCEPTION, LOAN_PAYMENT_PLAN, GNI_UTILITY, GLBL_BAKIYE, GLBL_CCY, TRN_BROKER, LOAN_TRANCHE_API, APEX_KRD2204_0_API_P, APEX_KRD2204_0_COLL_P, APEX_KRD2204_2_API_P, APEX_KRD2204_7_API_P, KRD2204_0_API; [get_loan_amount](#get-loan-amount), [get_ovd_date](#get-ovd-date), [generate_allocated_payment_list](#generate-allocated-payment-list). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invalid payment-type branch invokes R; candidate exceptions trigger rollback and batch-error logging. Outer utility and cursor errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
