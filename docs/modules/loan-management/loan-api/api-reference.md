@@ -94,6 +94,7 @@ Calculates or retrieves interest, penalty bases, rates, and recognition informat
 - [loan_int_diff_operation](#loan-int-diff-operation)
 - [do_int_calculation](#do-int-calculation)
 - [do_commission_recognition](#do-commission-recognition)
+- [do_Loan_Delay_Int_Rate_Upd](#do-loan-delay-int-rate-upd)
 
 **Functions**
 - [get_amount_for_pen_calc](#get-amount-for-pen-calc-1) — date, varchar2
@@ -183,8 +184,41 @@ Captures transaction metadata and loan operation history, and supports reversal 
 
 **Description**
 
-Reverses a previously recorded loan operation identified by its transaction ID. The procedure retrieves the related operation history and accounting journal information, checks the requested date and payment-plan controls, and delegates reversal of the affected loan and accounting records. The reversal is tied to the original transaction rather than a new loan request.
+Coordinates the reversal of an existing loan operation, including tranche restoration, mapped updates, accounting journal treatment, transaction-state changes and history maintenance. It works against the original transaction FID.
 
+##### 1. History eligibility and date control
+
+Read OPER_TYPE, DOC_NO, ADDITIONAL_INFO and TRN_DATE from LOAN_OPERATION_HISTORY, matching P_TX_FID. The history row must have TRN_TYPE different from D. With the default P_DATE_CONTROL = 'Y', its date must equal GLBL.GETSYSDATE. Passing exactly N bypasses the same-date filter. The SELECT INTO must return one row; any lookup exception invokes R.
+
+COURT_DECISION is explicitly excluded from the reversal path and invokes a not-declared deletion error. Other non-NULL operation types enter the normal path; no exhaustive whitelist is present.
+
+##### 2. Restore loan and tranche state
+
+Call LOAN_TRANCHE_API.DO_DELETE_OPERATION(P_TX_FID), then LOAN_API.REVERSE_UPDATE(P_TX_FID). The latter restores previous mapped values and logged table state and may request deletion of related operations. This method therefore relies on retained history and the behavior of its delegates.
+
+##### 3. Accounting treatment by original date
+
+Count GL_JOURNAL_LINES records matching the transaction FID and JE_STATUS = 'P'. Only if at least one posted line exists does the method request accounting reversal:
+
+| Original transaction date | Accounting call |
+|---|---|
+| Equals logical business date | MM_ACCOUNTING#.FIS_SIL(P_TX_FID, L_ERR) |
+| Different from logical business date | KRD_EOD.TERS_FIS_KES with the transaction FID and a reversal description |
+| No posted lines | Neither accounting call is executed |
+
+The local L_ERR value populated by FIS_SIL is not subsequently checked in this body. The exact implementation and transaction effects of these accounting calls are outside the supplied package.
+
+##### 4. Transaction state and history
+
+Update GLBL_TRANSACTION for the transaction FID, setting TRN_ARG = 'D' and TRN_STATE = 'DELETED'. No explicit affected-row validation follows this update. Then call CREATE_LOAN_HISTORY with the original operation type, document, original transaction date, transaction FID and TRN_TYPE = 'D'. This is a history state transition through a delegated method, not a direct DELETE of the history row here.
+
+##### 5. Optional plan control and transaction boundary
+
+Call DO_PLAN_CONTROL for the original document only when P_PLAN_CONTROL is exactly Y and the operation type is not OVD_AMOUNT_CORRECTION. The default date of the delegated procedure is used.
+
+There is no explicit COMMIT or ROLLBACK in DO_DELETE_OPERATION, and no outer exception handler after the initial lookup block. Failures during reversal can propagate after earlier changes have been made. Atomicity depends on the surrounding transaction and the called packages.
+
+**Source reference:** supplied LOAN_API Body, lines 2109–2175; Specification, lines 166–168.
 
 **Signature**
 
@@ -198,13 +232,13 @@ procedure do_delete_operation(p_tx_fid       number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier |
-| `p_date_control` | IN | Supplied `p_date_control` input (varchar2) |
-| `p_plan_control` | IN | Supplied `p_plan_control` input (varchar2) |
+| `p_tx_fid` | IN | Original transaction FID whose history and posted journals drive reversal |
+| `p_date_control` | IN | N bypasses same-business-date requirement; otherwise the original date must match |
+| `p_plan_control` | IN | Y enables post-reversal plan control except for OVD_AMOUNT_CORRECTION |
 
-**Dependencies:** `LOAN_TRANCHE_API`, `MM_ACCOUNTING#`, `KRD_EOD` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_TRANCHE_API, MM_ACCOUNTING#, KRD_EOD, GLBL; [reverse_update](#reverse-update), [create_loan_history](#create-loan-history), [do_plan_control](#do-plan-control).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing or ineligible history and excluded COURT_DECISION operations invoke R; dependent failures may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -441,9 +475,43 @@ function get_amount_by_range(p_oper_type    in varchar2,
 
 **Description**
 
-Calculates a loan amount for the selected document, date and amount category (`TOTAL`, `DEBT` or `DUE`). It joins the loan's linked `CS_ACCOUNT` records with account-type and payment-allocation configuration and evaluates accounts with a nonzero balance. When an operation type is supplied, the matching allocation configuration controls which account types participate.
+Returns an aggregate monetary amount for the selected loan using one of three calculation modes. It distinguishes the balance across eligible linked accounts, collectible debt and amounts selected for payment allocation.
 
-For `TOTAL`, it sums eligible account balances. For `DEBT`, it restricts the sum to the configured payable accounts. For `DUE`, it calculates the amount to collect using the account's allocation method: balance-based entries use the current eligible balance, whereas schedule-based entries use the relevant payment-plan amount for the requested date. The function therefore distinguishes the loan's total amount, collectible debt and current scheduled amount rather than returning the same balance for every request.
+##### 1. Mode and common account selection
+
+P_AMOUNT_TYPE is uppercased and stored in a VARCHAR2(20) variable. The accepted non-NULL modes are TOTAL, DEBT and DUE; other values invoke R. The NOT IN validation does not explicitly reject NULL.
+
+The query joins CS_ACCOUNT to KRD_TEKLIF_DETAY by loan document number, with outer joins to LOAN_ACC_TYPES_PR by account type and KRD_PYM_ORDER by account type and the loan's PYM_ORDER_TYPE. Accounts must match P_DOC_NO and have a nonzero absolute net balance. The balance expression is:
+
+`ABS(NVL(DAILY_CREDIT,0) - NVL(DAILY_DEBIT,0) + NVL(CREDIT,0) - NVL(DEBIT,0))`
+
+The absolute value is taken per account before aggregation; opposite signed balances do not cancel each other. The function does not explicitly filter closed loan/account records or perform currency conversion. Configuration joins are expected to produce the intended cardinality; duplicated matches can contribute multiple times.
+
+##### 2. Calculation modes
+
+| Mode | Payable filter | Amount contributed |
+|---|---|---|
+| TOTAL | None | Absolute account balance |
+| DEBT | NVL(IS_PAYABLE,'Y') = 'Y' | Absolute account balance |
+| DUE | NVL(IS_PAYABLE,'Y') = 'Y' | Balance for BY_BALANCE; GET_PLAN_PAYMENT_AMOUNT for BY_SCHEDULE; zero otherwise |
+
+For DUE, GET_PLAN_PAYMENT_AMOUNT receives the loan document, account type and supplied P_DATE. For TOTAL and DEBT, P_DATE does not select a historical balance: the source reads current CS_ACCOUNT balance fields. Even in DUE mode an account with zero current balance is excluded before its scheduled amount is considered.
+
+##### 3. Operation-specific filter and configuration errors
+
+When P_OPER_TYPE is non-NULL, an account passes only if the value appears in IN_LIST(LOAN_ACC_TYPES_PR.ALLOCATION_OPER_TYPE). This filter applies to all three modes, including TOTAL.
+
+The outer query keeps only rows with a nonzero calculated amount. For those rows, a missing account-type configuration or (in DUE mode) missing payment-order parameter produces a NULL projected account type, which invokes R. A missing DUE payment-order row can instead yield a zero amount and be excluded before this validation; not every missing configuration therefore produces an error.
+
+##### 4. Illustrative scenarios
+
+Assume a loan has principal balance 1,000, interest balance 80 and nonpayable limit balance 500. Assume unique valid configuration rows and no operation filter. TOTAL is 1,580; DEBT is 1,080. If DUE uses a principal schedule amount of 200 and BY_BALANCE for interest, DUE is 280. These illustrative values depend on the stated configuration and are not database test results.
+
+##### 5. Return and transaction effects
+
+Accumulate the nonzero selected amounts and return NVL(total,0). An empty selection produces zero, which does not distinguish an unknown document from a document with no eligible balances. There is no direct DML, COMMIT or ROLLBACK and no local catch-all exception handler.
+
+**Source reference:** supplied LOAN_API Body, lines 2177–2251; Specification, lines 170–174.
 
 **Signature**
 
@@ -459,16 +527,16 @@ function get_loan_amount(p_doc_no      in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_amount_type` | IN | Supplied `p_amount_type` input (varchar2) |
-| `p_date` | IN | Effective/processing date |
-| `p_oper_type` | IN | Operation type selector |
+| `p_doc_no` | IN | Loan document identifier used to select linked accounts |
+| `p_amount_type` | IN | TOTAL, DEBT or DUE; normalized with UPPER |
+| `p_date` | IN | Date passed to schedule-based DUE calculation; not a historical balance date for TOTAL/DEBT |
+| `p_oper_type` | IN | Optional allocation-operation filter applied to account configuration |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER aggregate of the selected account amounts; zero when no amount is accumulated.
 
-**Dependencies:** `P`, `O` · [Dependency register](dependencies.md).
+**Dependencies:** CS_ACCOUNT, LOAN_ACC_TYPES_PR, KRD_PYM_ORDER, KRD_TEKLIF_DETAY, IN_LIST; [get_plan_payment_amount](#get-plan-payment-amount).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Unsupported non-NULL amount mode or missing configuration for an included nonzero row invokes R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -1138,9 +1206,23 @@ Procedure do_Auto_Payment(p_min_id     number default null,
 
 **Description**
 
-Retrieves the minimum overdue threshold configured for the selected loan product in `PKRD_TURKOD_PR`. It matches the supplied product code to `URUN_KOD` and chooses the threshold according to the account category: `OVERDUE_MIN_AMOUNT_MAIN` for principal (`MAIN`) and `OVERDUE_MIN_AMOUNT_INT` for interest (`INT`).
+Resolves the product-level minimum overdue amount used by downstream delinquency decisions. It reads a single product configuration row from PKRD_TURKOD_PR using URUN_KOD = P_PRODUCT_CODE.
 
-A NULL threshold or an unsupported account-type selector is interpreted as zero. When the product configuration cannot be found, the lookup reports an application error. The value is used as a business threshold by subsequent overdue and penalty decisions, not as an amount to be posted.
+##### 1. Principal and interest mapping
+
+| P_ACC_TYPE | Configuration column |
+|---|---|
+| MAIN | OVERDUE_MIN_AMOUNT_MAIN |
+| INT | OVERDUE_MIN_AMOUNT_INT |
+| Other or NULL | NULL |
+
+The DECODE comparison does not uppercase the selector. NVL converts the selected NULL value to zero. For example, a product with principal threshold 20 and interest threshold 5 returns 20 for MAIN and 5 for INT. A selector such as OVD_MAIN or lowercase main returns zero rather than triggering an account-type error.
+
+##### 2. Scope and error behavior
+
+This is a product-level lookup only: it does not read contract-level overrides, apply a grace period, calculate overdue balances or enforce a nonnegative threshold. NO_DATA_FOUND invokes a specific product-not-found message through R; duplicate product rows and other lookup failures invoke a general product lookup error. Neither exception handler has an explicit return. There is no DML or transaction control.
+
+**Source reference:** supplied LOAN_API Body, lines 2253–2274; Specification, lines 176–177.
 
 **Signature**
 
@@ -1153,14 +1235,14 @@ function get_overdue_min_amount(p_product_code in number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_product_code` | IN | Supplied `p_product_code` input (number) |
-| `p_acc_type` | IN | Loan account type |
+| `p_product_code` | IN | Loan product code matched against PKRD_TURKOD_PR.URUN_KOD |
+| `p_acc_type` | IN | Exact MAIN or INT selector; other values resolve to zero |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** Configured minimum overdue amount, with NULL mapped to zero.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** PKRD_TURKOD_PR.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing product or other lookup failures invoke R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -1173,8 +1255,23 @@ function get_overdue_min_amount(p_product_code in number,
 
 **Description**
 
-Retrieves the overdue grace period configured for the specified loan product and account type. It reads the appropriate principal or interest grace-day setting from `PKRD_TURKOD_PR` after matching the product code. The returned day count is used when determining whether scheduled payments qualify for overdue processing.
+Resolves the product-level overdue grace-day configuration for principal or interest. It reads PKRD_TURKOD_PR using the supplied product code and requires exactly one matching row.
 
+##### 1. Selector and result
+
+| P_ACC_TYPE | Configuration column |
+|---|---|
+| MAIN | OVERDUE_GRACE_DAYS_MAIN |
+| INT | OVERDUE_GRACE_DAYS_INT |
+| Other or NULL | NULL |
+
+The exact DECODE selector is case-sensitive in the ordinary binary-comparison context. The returned value is NVL(configured value,0). For a product configured with 3 principal grace days and 5 interest grace days, MAIN returns 3 and INT returns 5. The function neither determines working-day versus calendar-day treatment nor adds the grace days to a date. It does not read loan-specific overrides or validate the returned value's sign or integrality.
+
+##### 2. Errors and side effects
+
+Missing product configuration is reported through a dedicated R message; all other lookup errors, including duplicate matches, use the general product lookup message. An unsupported selector is not an error if the product exists; it produces zero. No direct DML, COMMIT or ROLLBACK occurs.
+
+**Source reference:** supplied LOAN_API Body, lines 2276–2297; Specification, lines 179–180.
 
 **Signature**
 
@@ -1187,14 +1284,14 @@ function get_overdue_grace_days(p_product_code in number,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_product_code` | IN | Supplied `p_product_code` input (number) |
-| `p_acc_type` | IN | Loan account type |
+| `p_product_code` | IN | Loan product code matched against PKRD_TURKOD_PR.URUN_KOD |
+| `p_acc_type` | IN | Exact MAIN or INT selector; other values resolve to zero |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** Configured product-level grace-day count; NULL becomes zero.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** PKRD_TURKOD_PR.
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing product or other lookup failures invoke R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -2980,6 +3077,57 @@ function get_basis_year_days_cnt(p_int_calc_type in varchar2,
 
 ---
 
+<a id="do-loan-delay-int-rate-upd"></a>
+#### do_Loan_Delay_Int_Rate_Upd
+
+**Type:** Procedure
+
+**Description**
+
+Attempts to update the debit interest rate of open tracking accounts for matured loan facilities when a nonzero account balance remains. The source comment describes updating the tracking-balance interest rate after maturity.
+
+##### 1. Selection of facilities and accounts
+
+Use GLBL.GETSYSDATE as the processing date. Join KRD_TESIS to CS_ACCOUNT by MUSTERI_NO = ACCOUNT_NO and TAKIP_HESAP_NO = ACCOUNT_SUB. An account qualifies when its signed net balance (daily credit minus daily debit plus credit minus debit, with NULL values replaced by zero) is nonzero, ACC_CLOSED_DATE is NULL and VADE_TAR is strictly earlier than the logical date. A facility maturing on the logical date is not included.
+
+The join does not explicitly match branch identifiers or filter account type. The selected account's branch, account number and subnumber are used later for the update.
+
+##### 2. Determine the proposed rate and compare
+
+Call LOAN_API.GET_DELAY_INT_RATE(SENED_NO, 'SON') for every selected facility/account combination. Compare NVL(DEBIT_INTEREST_RATIO,0) to NVL(proposed rate,0). Only unequal values enter the loop. No account update is performed when the two comparison values are equal.
+
+##### 3. Zero-rate protection and update
+
+If the proposed rate is NULL or zero and the existing debit interest rate is nonzero, invoke R with a message stating that the final delay interest rate is zero while the current delay interest rate is not zero.
+
+Otherwise the UPDATE assigns the proposed rate directly to CS_ACCOUNT.DEBIT_INTEREST_RATIO using the selected BRANCH_ID, ACCOUNT_NO and ACCOUNT_SUB. It does not update KRD_TESIS, create a journal or register loan history in this routine. No affected-row validation follows the UPDATE.
+
+##### 4. Source discrepancy with GET_DELAY_INT_RATE
+
+The supplied GET_DELAY_INT_RATE implementation only maps ADI to GEC_F_ORAN; SON has no matching DECODE branch. On successful lookup SON returns NULL, while an exception returns zero. With that implementation, an existing nonzero rate triggers the zero-rate validation and an existing zero or NULL rate is excluded by the comparison. A successful nonzero final-rate update cannot be demonstrated from these two supplied implementations alone, assuming R raises on the validation failure. This requires source-owner confirmation; no alternative SON calculation is invented.
+
+##### 5. Error handling and transaction control
+
+The inner per-account WHEN OTHERS handler invokes R with branch, customer, original loan account number and SQLERRM. The routine does not explicitly roll back or commit. The behavior of R determines whether the failure propagates or later candidates can be processed. No scheduler frequency or execution order is established by the supplied body.
+
+**Source reference:** supplied LOAN_API Body, lines 8914–8953; Specification, line 477.
+
+**Signature**
+
+```sql
+Procedure do_Loan_Delay_Int_Rate_Upd;
+```
+
+**Parameters:** None.
+
+**Dependencies:** GLBL.GETSYSDATE, KRD_TESIS, CS_ACCOUNT; [Get_Delay_Int_Rate](#get-delay-int-rate).
+
+**Errors:** A zero or NULL proposed rate with a nonzero current rate invokes R; per-account failures are reported with loan/account context. See [Error Handling](error-handling.md).
+
+[↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
+
+---
+
 <a id="get-delay-int-rate"></a>
 #### Get_Delay_Int_Rate
 
@@ -2987,8 +3135,34 @@ function get_basis_year_days_cnt(p_int_calc_type in varchar2,
 
 **Description**
 
-Retrieves the applicable delayed-interest rate for a specified loan and delay category. It reads loan settings from `KRD_TEKLIF_DETAY` and selects the rate associated with the requested delay type. The return value is a rate, not a calculated overdue amount.
+Returns the delayed-interest rate expression implemented by the supplied body for a loan document and delay-type selector. The function must be read together with [do_Loan_Delay_Int_Rate_Upd](#do-loan-delay-int-rate-upd), which requests the SON type.
 
+##### 1. Source lookup and rate selection
+
+Select URUN_KOD, FAIZ_ORAN and a computed value from KRD_TEKLIF_DETAY where SENED_NO = P_LOAN_ID. URUN_KOD and FAIZ_ORAN are fetched into local variables but do not affect the returned expression in the supplied implementation.
+
+The rate expression is DECODE(P_DELAY_TYPE, 'ADI', GEC_F_ORAN) multiplied by a day-count factor. The factor is 360 only when the substring following the first slash in INT_CALC_TYPE is exactly '360'; otherwise it is 365. A NULL convention also takes the 365 default branch.
+
+##### 2. Return cases and illustration
+
+| Selector / lookup outcome | Returned value |
+|---|---|
+| ADI, suffix exactly 360 | GEC_F_ORAN × 360 |
+| ADI, other suffix | GEC_F_ORAN × 365 |
+| SON or any other nonmatching selector, successful lookup | NULL |
+| Any raised exception | 0 |
+
+For example, if GEC_F_ORAN = 0.05 and the suffix is 360, the function returns 18. The numerical units of GEC_F_ORAN are not independently established here. A convention string such as 30/360 AZ does not have an exact 360 suffix and therefore takes the 365 branch.
+
+##### 3. Important cross-method discrepancy
+
+DO_LOAN_DELAY_INT_RATE_UPD calls this function with SON, but the supplied DECODE has no SON branch. This is a source-observed discrepancy, not an assumption that a final overdue rate can be inferred. A successful SON lookup therefore produces NULL; a lookup exception produces zero. The updater treats NULL as zero for comparison and validation.
+
+##### 4. Error handling and effects
+
+WHEN OTHERS returns zero, including missing or duplicate loan rows and conversion/lookup exceptions. This masks the distinction between an actual zero rate and an unsuccessful lookup. The function reads KRD_TEKLIF_DETAY and contains no DML or transaction control.
+
+**Source reference:** supplied LOAN_API Body, lines 2937–2961; Specification, lines 225–226.
 
 **Signature**
 
@@ -3001,14 +3175,14 @@ Function Get_Delay_Int_Rate(p_Loan_Id    In Varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Loan_Id` | IN | Supplied `p_Loan_Id` input (Varchar2) |
-| `p_Delay_Type` | IN | Supplied `p_Delay_Type` input (Varchar2) |
+| `p_Loan_Id` | IN | Loan document number matched against KRD_TEKLIF_DETAY.SENED_NO |
+| `p_Delay_Type` | IN | ADI selects GEC_F_ORAN; SON and other values have no matching branch in supplied body |
 
-**Returns:** `Number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER computed rate for ADI, NULL for an unmatched selector on successful lookup, or zero on exception.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY; [do_Loan_Delay_Int_Rate_Upd](#do-loan-delay-int-rate-upd).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** All caught exceptions return zero; unsupported selectors can return NULL without an exception. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
@@ -3520,8 +3694,50 @@ procedure evaluate_limit_amount(p_min_id        number default 0,
 
 **Description**
 
-Creates or removes a credit tranche for the specified loan contract according to `P_TRN_TYPE`. It finds the matching loan details in `KRD_TEKLIF_DETAY` and uses tranche-related services and transaction information to process the amount, tranche type and term. The transaction identifier is an `IN OUT` parameter, allowing the caller to receive or reuse the related transaction context.
+Provides a common entry point for creating or deleting a tranche through either the tranche-aware package or the standard KRD2204 execution workflow. It also establishes the transaction identifier used by the selected processing path.
 
+##### 1. Transaction context and operation selection
+
+The local transaction identifier is initialized with NVL(P_TX_FID, TRN_BROKER.GET_ID), then assigned to the IN OUT parameter P_TX_FID before validating the requested operation. The supported operation codes are exactly CREATE and DELETE; the routine does not normalize their case.
+
+##### 2. CREATE: resolve the loan and select the processing path
+
+Creation requires non-NULL P_CONTRACT_NO and P_TRANCHE_AMOUNT. The procedure selects the loan record from KRD_TEKLIF_DETAY using MUKAVELE_NO (contract number, not SENED_NO). Any lookup exception is reported through R. There is no direct positive-amount validation in this wrapper.
+
+When WITH_TRANCHE_INFO_YN = 'Y', it delegates to LOAN_TRANCHE_API.DO_CREATE_TRANCHE, forwarding all seven parameters, including tranche type, term, commission/interest amount and IN OUT transaction ID. It immediately returns after this call; the standard KRD2204 path is not executed.
+
+##### 3. CREATE: standard loan execution path
+
+For other values of WITH_TRANCHE_INFO_YN, set KRD2204_0_API.G_CALLER to OAPI and G_TXFID to the local transaction ID. Call APEX_KRD2204_0_API_P.INS_KRD2204_0 with these settings:
+
+| Input | Value or source |
+|---|---|
+| Operation | TRANCHE |
+| Document and memorandum | SENED_NO and MEMORANDUM_ID from the loan |
+| Allocation type | 1 |
+| Transaction amount | NVL(P_TRANCHE_AMOUNT,0) |
+| Tranche type and term | NULL |
+| Commission amount / commission schedule | 0 / N |
+| State / EOD transaction | I / N |
+| Has schedule update type | N |
+
+P_TRANCHE_TYPE, P_TRACNHE_TERM and P_INT_COM_AMOUNT are not forwarded to the standard insertion path. The newly generated FID from APEX_KRD2204_0_COLL_P.G_NEW_FID is assigned to KRD2204_0_API.G_FID.
+
+Next, call KRD2204_0_API.UPDATE_PAYMENT_PLAN using the TRANCHE operation, loan document number, transaction amount and the loan's configured SCHEDULE_UPDATE_TYPE. Call KRD2204_0_API.JUSTDOIT with VALIDATE before the final execution call.
+
+##### 4. DELETE: existing transaction lookup
+
+For DELETE, retrieve TRN_ID from GLBL_TRANSACTION by the local transaction FID. Pass the resulting TRN_ID to APEX_KRD2204_0_API_P.DEL_KRD2204_0 as P_FID. This branch does not select the loan by contract number or explicitly dispatch according to WITH_TRANCHE_INFO_YN. A valid existing transaction identifier is therefore necessary for the intended deletion.
+
+Both the standard CREATE branch and DELETE branch conclude by calling KRD2204_0_API.JUSTDOIT with the local transaction FID.
+
+##### 5. Effects, errors and implementation limits
+
+There is no explicit COMMIT or ROLLBACK in this wrapper. The called packages determine actual tranche records, payment-plan changes, validation, accounting and transaction effects. On an exception the outer handler assigns the local transaction identifier to P_TX_FID and invokes R with SQLERRM; propagation to the caller depends on Oracle IN OUT semantics and the helper's behavior.
+
+The supplied body declares L_LOAN_TRANCHE_LIST twice in the same declaration block. This is a source-review finding; compilation has not been verified. No source correction is implied by this documentation.
+
+**Source reference:** supplied LOAN_API Body, lines 8955–9050; Specification, lines 158–164.
 
 **Signature**
 
@@ -3539,17 +3755,17 @@ procedure do_create_tranche(p_contract_no    varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_contract_no` | IN | Supplied `p_contract_no` input (varchar2) |
-| `p_tranche_type` | IN | Supplied `p_tranche_type` input (varchar2) |
-| `p_tracnhe_term` | IN | Supplied `p_tracnhe_term` input (varchar2) |
-| `p_tranche_amount` | IN | Supplied `p_tranche_amount` input (number) |
-| `p_int_com_amount` | IN | Supplied `p_int_com_amount` input (number) |
-| `p_trn_type` | IN | Transaction direction/type selector |
-| `p_tx_fid` | IN OUT | Transaction identifier |
+| `p_contract_no` | IN | Contract number matched against KRD_TEKLIF_DETAY.MUKAVELE_NO during CREATE |
+| `p_tranche_type` | IN | Optional tranche type forwarded only in the tranche-aware CREATE path |
+| `p_tracnhe_term` | IN | Optional tranche term; original source spelling retained; forwarded in tranche-aware path |
+| `p_tranche_amount` | IN | Requested tranche amount; required for CREATE |
+| `p_int_com_amount` | IN | Optional amount forwarded in tranche-aware path; standard insertion sets commission to zero |
+| `p_trn_type` | IN | CREATE or DELETE (case-sensitive) |
+| `p_tx_fid` | IN OUT | Existing or generated transaction FID; assigned before dispatch |
 
-**Dependencies:** `LOAN_TRANCHE_API`, `APEX_KRD2204_0_API_P`, `KRD2204_0_API` · [Dependency register](dependencies.md).
+**Dependencies:** TRN_BROKER, LOAN_TRANCHE_API, KRD2204_0_API, APEX_KRD2204_0_API_P, APEX_KRD2204_0_COLL_P; [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing CREATE inputs, loan or transaction lookup failure, invalid operation and dependent-operation exceptions invoke R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-limits-tranches-and-overdrafts)
 
@@ -3790,8 +4006,19 @@ procedure do_journal_control(p_branch_id   IN Number,
 
 **Description**
 
-Retrieves the transaction caller identifier associated with the specified loan operation type from `LOAN_OPERATION_DESC`. The lookup matches the requested operation type and returns its configured caller value. An application error is reported if the operation has no matching configuration.
+Resolves the transaction-caller identifier used by a configured loan operation. It provides the mapping between a business operation code and the caller value passed to transaction or accounting services.
 
+##### 1. Lookup contract
+
+Select TRN_CALLER from LOAN_OPERATION_DESC where OPER_TYPE equals P_OPER_TYPE. No normalization, alternative mapping, ordering or default caller is supplied. Exactly one record must match. The stored caller is returned unchanged, including NULL if the selected configuration contains NULL.
+
+For example, EVALUATE_LIMIT_AMOUNT requests the mapping for LIMIT_EVALUATION before constructing its journal entries. This function resolves that caller identifier; it does not itself allocate a transaction FID, create a journal or authorize an operation.
+
+##### 2. Error behavior
+
+NO_DATA_FOUND invokes R with an operation-not-found message. Any other lookup failure, including multiple matching rows, invokes R with a general lookup message. The exception handlers contain no explicit return value. The Oracle error number depends on the external R helper. No DML or transaction control occurs.
+
+**Source reference:** supplied LOAN_API Body, lines 2299–2314; Specification, line 182.
 
 **Signature**
 
@@ -3803,13 +4030,13 @@ function get_trn_caller_id(p_oper_type in varchar2) return number;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_oper_type` | IN | Operation type selector |
+| `p_oper_type` | IN | Exact business operation code matched against LOAN_OPERATION_DESC.OPER_TYPE |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** Configured TRN_CALLER as NUMBER, including NULL when stored as NULL.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_OPERATION_DESC; [evaluate_limit_amount](#evaluate-limit-amount).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing operation mapping or another lookup failure invokes R. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-accounting-and-audit)
 
