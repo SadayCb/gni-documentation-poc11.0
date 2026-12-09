@@ -549,8 +549,35 @@ function get_loan_amount(p_doc_no      in varchar2,
 
 **Description**
 
-Generates or retrieves a loan offer identifier for the requested branch and date. It updates the offer-number tracking data in `KRD_TEKLIF_NO`, ensuring the returned identifier follows the configured numbering process. The method includes an explicit commit and therefore affects transaction handling even though it is declared as a function.
+Allocates a new branch-and-month loan offer identifier using a persisted counter. It is a state-changing function with an autonomous transaction, rather than a read-only identifier lookup.
 
+##### 1. Counter partition
+
+The branch defaults to GLBL.GETSUBE and the date defaults to GLBL.GETSYSDATE. Format the supplied date as MMYYYY to obtain the monthly counter key. The counter is stored in KRD_TEKLIF_NO, matched by SUBE_KOD and AY.
+
+##### 2. Allocate the next sequence
+
+UPDATE the matching counter row, increasing TEKLIF_NO by one and capturing the resulting value through RETURNING INTO. If SQL%ROWCOUNT is less than one, INSERT a new row with the branch, counter 1 and month key; use 1 as the allocated sequence. No explicit locking beyond the UPDATE, duplicate-insert retry or unique-key handling is implemented in this function. Existing-row concurrency and first-row initialization depend on Oracle locking and the table's constraints.
+
+##### 3. Identifier format
+
+Concatenate LPAD(branch,3,'0'), the literal T, TO_CHAR(date,'mmyy'), and LPAD(sequence,5,'0').
+
+| Component | Example |
+|---|---|
+| Branch | 007 |
+| Type marker | T |
+| Month and two-digit year | 1226 |
+| Sequence | 00042 |
+| Result | 007T122600042 |
+
+For a new counter in that branch/month the illustrative first result is 007T122600001. The formatted widths are not independently validated; LPAD can shorten an input longer than its target width. The return buffer is VARCHAR2(20).
+
+##### 4. Autonomous transaction semantics
+
+PRAGMA AUTONOMOUS_TRANSACTION declares an independent transaction. The explicit COMMIT persists the counter allocation before returning the identifier. Rolling back the caller's outer loan operation does not undo this allocation, so gaps in offer numbers can occur. There is no explicit exception handler or retry; failures from lookup/update/insert, formatting or commit can propagate. No loan offer itself is inserted by this method.
+
+**Source reference:** supplied LOAN_API Body, lines 3119–3140; Specification, lines 244–246.
 
 **Signature**
 
@@ -564,14 +591,14 @@ Function get_offer_id(p_branch_id In Number Default Glbl.Getsube,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_branch_id` | IN | Supplied `p_branch_id` input (Number) |
-| `P_date` | IN | Effective/processing date |
+| `p_branch_id` | IN | Branch identifier used for the counter partition and three-character prefix |
+| `P_date` | IN | Date determining MMYYYY counter partition and MMYY identifier segment |
 
-**Returns:** `Varchar2` result; interpretation follows the documented purpose and source processing.
+**Returns:** VARCHAR2 newly allocated offer identifier.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_NO, GLBL.GETSUBE, GLBL.GETSYSDATE. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit application error handler; counter DML and formatting errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-loan-operations-and-controls)
 
@@ -1401,8 +1428,27 @@ function get_overdue_grace_days(p_product_code in number,
 
 **Description**
 
-Returns the next applicable payment-plan amount for a specified loan, account type and reference date. It reads scheduled installments from `LOAN_PAYMENT_PLAN` and uses the supplied date and account-type selection to identify the relevant future or outstanding plan payment. The function is a plan lookup rather than a payment execution routine.
+Returns a nonnegative aggregate of open scheduled amounts through the next plan date on or after the supplied reference date. It reads the standard payment-plan table; it does not collect a payment.
 
+##### 1. Determine the next-date boundary
+
+Find MIN(PLAN_DATE) from LOAN_PAYMENT_PLAN for the requested document with PLAN_DATE >= P_DATE. The boundary query does not filter account type, closed status or outstanding amount. If no future or same-date row exists, the boundary is NULL and the outer date comparison does not select rows.
+
+##### 2. Aggregate selection
+
+The outer query requires the requested DOC_NO, IS_CLOSED = 'N', HAS_PAYMENT_PLAN_YN = 'Y' in LOAN_ACC_TYPES_PR, and either the exact account type or the literal ALL selector. It includes all qualifying rows whose plan date is on or before the next-date boundary, not solely rows on the boundary date.
+
+The supplied body joins the two tables using A.DOC_NO = P.ACC_TYPE, rather than A.ACC_TYPE = P.ACC_TYPE. This literal predicate is important: the intended account-configuration join cannot be substituted when describing actual behavior. A normal document without a matching account-type configuration value under this predicate may return zero. This is a static source observation, not a tested production defect.
+
+##### 3. Amount and illustrative behavior
+
+Sum NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0) across qualifying rows, default an empty aggregate to zero, and return GREATEST(0,total). Assuming rows satisfy all actual predicates, outstanding amounts of 40 on an earlier date and 100 at the next date contribute 140. A later installment is excluded. Negative net totals are clamped to zero; individual rows are not independently clamped.
+
+##### 4. Effects
+
+No tranche dispatch, direct DML, COMMIT, ROLLBACK or local exception handler. Compare [get_plan_payment_amount](#get-plan-payment-amount), which uses an explicit cutoff date, a different configuration join and a tranche-aware branch.
+
+**Source reference:** supplied LOAN_API Body, lines 3086–3106; Specification, lines 240–242.
 
 **Signature**
 
@@ -1417,14 +1463,14 @@ Function get_next_Plan_Pym(p_doc_no   In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `P_date` | IN | Effective/processing date |
-| `p_acc_type` | IN | Loan account type |
+| `P_date` | IN | Reference date used to select the next plan-date boundary |
+| `p_acc_type` | IN | Exact account type or ALL for unrestricted account-type selection |
 
-**Returns:** `Number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER nonnegative net outstanding sum through the next plan-date boundary.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR. See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business exception; SQL errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -1437,8 +1483,27 @@ Function get_next_Plan_Pym(p_doc_no   In Varchar2,
 
 **Description**
 
-Retrieves the planned payment amount for the specified loan, date and optional account type. It determines whether the loan uses tranche-specific schedules and selects the applicable plan information accordingly. The result represents a scheduled amount for the selected context rather than a general account balance.
+Returns outstanding scheduled amounts through the requested date, dispatching to a tranche-aware implementation when the loan configuration requires it. It measures scheduled debt, not necessarily the current accounting balance.
 
+##### 1. Resolve the schedule type
+
+Select WITH_TRANCHE_INFO_YN from KRD_TEKLIF_DETAY where SENED_NO equals P_DOC_NO. The lookup requires exactly one loan row. When the flag is exactly Y, immediately return LOAN_TRANCHE_API.GET_PLAN_PAYMENT_AMOUNT with the same document, date and account type and P_TRANCHE_NO = NULL. The exact interpretation of a NULL tranche selector and any return clamp in that branch belong to the delegated implementation, not this wrapper.
+
+##### 2. Standard loan selection
+
+For all other flag values, including NULL, join LOAN_PAYMENT_PLAN to LOAN_ACC_TYPES_PR by ACC_TYPE. Select rows matching the loan document, configured HAS_PAYMENT_PLAN_YN = 'Y', IS_CLOSED = 'N' and PLAN_DATE <= P_DATE. P_ACC_TYPE is optional: the predicate A.ACC_TYPE = NVL(P_ACC_TYPE,A.ACC_TYPE) restricts to the supplied exact account type, or permits all matching types when NULL. The literal ALL is not a wildcard here.
+
+No explicit restriction to non-grace or positive installment rows is applied.
+
+##### 3. Outstanding balance calculation
+
+Sum NVL(PAYMENT_AMOUNT,0) minus NVL(PAID_AMOUNT,0). Default the aggregate to zero, then return GREATEST(0,total). For example, two selected installments of 150 with 50 paid and 200 with 40 paid yield 260. An installment dated after P_DATE or marked closed contributes nothing. The nonnegative clamp is applied after aggregation; negative row amounts can offset positive ones.
+
+##### 4. Relationship to other methods and errors
+
+GET_LOAN_AMOUNT uses this method for BY_SCHEDULE accounts in DUE mode. Unlike GET_NEXT_PLAN_PYM, the cutoff is the exact supplied date rather than a date derived from the next installment. No local exception handler or explicit transaction control is present. A missing or duplicate loan row raises the SELECT INTO exception rather than returning zero; an existing standard loan with no matching eligible installments returns zero.
+
+**Source reference:** supplied LOAN_API Body, lines 3142–3173; Specification, lines 249–252.
 
 **Signature**
 
@@ -1454,14 +1519,14 @@ function get_plan_payment_amount(p_doc_no   in varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `p_date` | IN | Effective/processing date |
-| `p_acc_type` | IN | Loan account type |
+| `p_date` | IN | Inclusive plan-date cutoff; defaults to logical business date |
+| `p_acc_type` | IN | Optional exact account type; NULL permits all matching types in standard branch |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER outstanding standard-plan aggregate clamped at zero, or the delegated tranche result.
 
-**Dependencies:** `LOAN_TRANCHE_API` · [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, LOAN_TRANCHE_API.GET_PLAN_PAYMENT_AMOUNT; [get_loan_amount](#get-loan-amount). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No local exception handler; loan lookup or tranche/SQL errors may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payments-and-balances)
 
@@ -1924,8 +1989,44 @@ function get_grace_info(p_Doc_No          In Varchar2,
 
 **Description**
 
-Produces a commission payment schedule over the supplied date range for the specified amount and interest-calculation convention. The pipelined function calculates the corresponding commission installments and returns the generated schedule rows. Its output can be consumed as a table rather than written to a loan record by the function itself.
+Generates a pipelined commission recognition/payment schedule by allocating a supplied total commission across monthly periods using the configured day-count convention. It calculates schedule rows without inserting them into a loan payment-plan table.
 
+##### 1. Input dates and total duration
+
+Initialize the working start and maturity dates through TO_DATE(P_BEGIN_DATE,'DD.MM.YY') and TO_DATE(P_END_DATE,'DD.MM.YY'). Because these inputs are already DATE values, the implicit conversion to text can depend on the session NLS date format. Compute total duration D through GLBL_FAIZ.DAYS_BETWEEN2 with the working maturity, start and P_INT_CALC_TYPE. These declaration-time expressions are evaluated before the executable validation.
+
+The executable block invokes R through GNI_MESSAGE for missing start/end dates, a start date on or after the end date, or an amount less than or equal to zero. NULL amount is not explicitly rejected by the comparison. Rows are piped only if D is positive.
+
+##### 2. Monthly period construction
+
+Start with the earlier of the start month's last day and the maturity date. Advance each boundary by ADD_MONTHS(boundary,1), capped at maturity. Stop when the boundary equals maturity.
+
+| Period | Days assigned |
+|---|---|
+| First, with maturity beyond the first boundary | DAYS_BETWEEN2(boundary + 1, start, convention) |
+| First, with maturity at that boundary | DAYS_BETWEEN2(boundary, start, convention) |
+| Intermediate | 30 |
+| Final, after the first period | Day-of-month of maturity minus 1 |
+
+The last-day subtraction is deliberate in the source comment: commission is not calculated for the final day. A period is stored only if its day count is positive. For example, a maturity on the first of a month in the final-period branch contributes zero days and creates no separate row for that period.
+
+##### 3. Schedule posting dates
+
+For every stored period, set ODE_TAR to GLBL_TARIH.ONCEKI_ISGUNU(LAST_DAY(boundary)+1). The actual date is resolved by the configured business calendar. This is a month-end-oriented schedule date even when the last boundary falls before calendar month-end; the code does not separately cap the returned payment date at the contractual maturity date.
+
+##### 4. Allocation and residual settlement
+
+Let C be the original commission, D the total duration and d_i the stored period days. For each nonfinal stored row, allocate TRUNC(C / D × d_i, 2). Maintain a running remaining commission initialized to C, subtracting each allocated amount. The last stored row receives the entire remaining commission rather than its independently calculated share.
+
+For example, assume the day-count service returns D = 90 and the stored day counts are 30, 30 and 30, with C = 100. The installments are 33.33, 33.33 and 33.34, leaving remaining amounts 66.67, 33.34 and 0.00. This demonstrates final residual settlement; actual period days depend on the dates and convention.
+
+No additional nonnegative clamp is applied to the final allocation. The stored period-day total is not explicitly reconciled against D, so the day-count convention and calendar behavior matter.
+
+##### 5. Output and transaction behavior
+
+Each PIPE ROW returns KRD_KOM_PLAN_RT with ODE_TAR (payment date), KOM_TUTAR (allocated commission), GUNSAYI (period days) and KOM_TUTAR_QALIQ (remaining commission after that row). No row is explicitly inserted or committed. The code loops between collection FIRST and LAST when D > 0; an empty collection in that branch is not separately guarded. Date, calendar, arithmetic and collection exceptions are not caught locally.
+
+**Source reference:** supplied LOAN_API Body, lines 2963–3052; Specification, lines 229–234.
 
 **Signature**
 
@@ -1942,16 +2043,16 @@ Function get_commission_schedule(p_begin_date    In Date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_begin_date` | IN | Supplied `p_begin_date` input (Date) |
-| `p_end_date` | IN | Supplied `p_end_date` input (Date) |
-| `p_amount` | IN | Amount supplied for processing |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
+| `p_begin_date` | IN | Commission calculation start date |
+| `p_end_date` | IN | Contractual end date; final day excluded according to period rules |
+| `p_amount` | IN | Total commission to allocate; nonpositive values rejected |
+| `p_int_calc_type` | IN | Day-count convention passed to GLBL_FAIZ.DAYS_BETWEEN2 |
 
-**Returns:** `Krd_Kom_Plan_Tt` result; interpretation follows the documented purpose and source processing.
+**Returns:** Pipelined KRD_KOM_PLAN_TT rows containing payment date, installment amount, days and remaining commission.
 
-**Dependencies:** `GLBL_FAIZ`, `GNI_MESSAGE`, `GLBL_TARIH` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL_FAIZ.DAYS_BETWEEN2, GLBL_TARIH.ONCEKI_ISGUNU, GNI_MESSAGE, KRD_KOM_PLAN_RT. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Missing dates, invalid date order and nonpositive commission invoke R; dependent calculation exceptions may propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -1964,8 +2065,34 @@ Function get_commission_schedule(p_begin_date    In Date,
 
 **Description**
 
-Calculates a loan-related date by moving the supplied date forward or backward by the requested number of months. When a preferred payment day is supplied, the function tries to align the resulting date with that day, accounting for months in which the day does not exist. It returns the computed date without changing loan data.
+Calculates a loan schedule date using either Oracle month arithmetic or a forward search for a preferred payment day. The two branches are not equivalent for zero or negative month counts.
 
+##### 1. No preferred payment day
+
+When P_DAY is NULL, directly return ADD_MONTHS(P_DATE,P_MONTHS). Oracle's normal month-end adjustment applies, and a negative month count moves backward.
+
+##### 2. Preferred payment day
+
+When P_DAY is non-NULL, initialize a working date to P_DATE and a match counter to zero. Advance the date by one calendar day before each test. A date counts as a match when either its day-of-month equals P_DAY, or it is the month's last day and P_DAY exceeds the number of days in that month. Increment the counter for each match and return the working date when the counter equals ABS(P_MONTHS).
+
+The search always advances forward, even for negative P_MONTHS. It counts occurrences after the input date, not calendar-month boundaries. If the preferred day occurs later in the same month, that occurrence can be the first match.
+
+##### 3. Illustrative date scenarios
+
+| Starting date | Months | Preferred day | Result under ordinary Gregorian calendar |
+|---|---:|---:|---|
+| 10 Jan 2026 | 1 | 15 | 15 Jan 2026 |
+| 31 Jan 2026 | 1 | 31 | 28 Feb 2026 |
+| 31 Jan 2026 | -1 | 31 | 28 Feb 2026 |
+| 31 Jan 2026 | -1 | NULL | 31 Dec 2025 |
+
+The function does not adjust to working days; callers such as GET_PLAN_MONTH_COUNT apply their own calendar handling.
+
+##### 4. Input constraints and termination
+
+The preferred-day loop has no iteration limit or explicit validation. A NULL date, NULL/fractional month count or a preferred day that never matches (for example zero) can prevent the equality exit condition from being reached. With zero months the routine can return the next day when the counter remains zero, or fail to reach zero again if the first tested day increments it. Callers should use a valid date, positive integer month count and a valid integer payment day for this branch. No database access, DML or transaction control occurs.
+
+**Source reference:** supplied LOAN_API Body, lines 3054–3084; Specification, lines 236–238.
 
 **Signature**
 
@@ -1979,15 +2106,15 @@ function add_months_for_loan(p_date   date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_date` | IN | Effective/processing date |
-| `p_months` | IN | Supplied `p_months` input (number) |
-| `p_day` | IN | Supplied `p_day` input (number) |
+| `p_date` | IN | Starting date for month arithmetic or forward date scan |
+| `p_months` | IN | Month offset without preferred day; absolute number of matches with preferred day |
+| `p_day` | IN | Optional preferred day of month; month-end substitutes for unavailable larger day |
 
-**Returns:** `date` result; interpretation follows the documented purpose and source processing.
+**Returns:** DATE computed by ADD_MONTHS or the forward preferred-day search.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** Oracle ADD_MONTHS, LAST_DAY and EXTRACT; [get_Plan_Month_Count](#get-plan-month-count). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit application validation; invalid preferred-day inputs can cause nontermination or date arithmetic errors. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2000,8 +2127,37 @@ function add_months_for_loan(p_date   date,
 
 **Description**
 
-Calculates the number of repayment months between the supplied start and end dates under the chosen interest day-count convention. It also considers whether working-day adjustments and a preferred payment day apply. The returned count is used for schedule-related calculations rather than reflecting the number of payments already made.
+Counts schedule-date iterations between a start and maturity date, including the initial iteration and the final boundary. The result is not simply MONTHS_BETWEEN or the count of paid installments.
 
+##### 1. Initial duration gate
+
+Calculate L_MUDDET with GLBL_FAIZ.DAYS_BETWEEN2 using P_END_DATE, P_START_DATE and P_INT_CALC_TYPE. Initialize the result to zero. Only a strictly positive duration enters the counting loop. The internal L_DAYS_DIFF tolerance is zero (the earlier value 15 is commented out).
+
+##### 2. Date generation and counting
+
+Initialize the start payment date to LEAST(P_START_DATE,P_END_DATE) and the current calculation date to that initial date. At the beginning of each loop, compute the convention-based remaining days. If the result is <= 0, set the calculation date to P_END_DATE.
+
+Increment the month count, then exit if the calculation date equals P_END_DATE. Otherwise generate the next candidate from the original start date by calling ADD_MONTHS_FOR_LOAN(start, current count, P_PYMT_DAY). When P_WORK_DAYS = 'Y', adjust the candidate using NEXT_WORKING_DATE(candidate - 1), capped at maturity. Otherwise simply cap the unadjusted candidate at maturity.
+
+The candidate is always calculated from the original start date with an increasing count, not by repeatedly adding one month to the previous adjusted date.
+
+##### 3. Illustrative boundary counts
+
+Assume positive convention-based day counts until maturity, no working-day adjustment and no preferred payment day:
+
+| Start | End | Counted dates | Result |
+|---|---|---|---:|
+| 10 Jan 2026 | 10 Feb 2026 | 10 Jan, 10 Feb | 2 |
+| 10 Jan 2026 | 25 Feb 2026 | 10 Jan, 10 Feb, 25 Feb | 3 |
+| 10 Jan 2026 | 10 Jan 2026 | None if duration is zero | 0 |
+
+These examples illustrate inclusive loop counting; a convention or working-day adjustment can change the sequence. Preferred-day generation may also select a day in the start month after the initial date.
+
+##### 4. Return and limitations
+
+Return NVL(month count,0). P_WORK_DAYS is not separately validated; any value other than exact Y uses the unadjusted branch. There is no loop iteration cap, explicit validation of the preferred day or local exception handler. The method relies on valid input and progress of the date-generation helpers. It does not read a stored payment plan, perform DML or control transactions.
+
+**Source reference:** supplied LOAN_API Body, lines 3236–3277; Specification, lines 273–278.
 
 **Signature**
 
@@ -2018,17 +2174,17 @@ Function get_Plan_Month_Count(p_Start_Date    In Date,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_Start_Date` | IN | Supplied `p_Start_Date` input (Date) |
-| `p_End_Date` | IN | Supplied `p_End_Date` input (Date) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
-| `p_work_days` | IN | Supplied `p_work_days` input (varchar2) |
-| `p_pymt_day` | IN | Supplied `p_pymt_day` input (number) |
+| `p_Start_Date` | IN | Initial schedule date |
+| `p_End_Date` | IN | Maturity boundary included in the positive-duration counting loop |
+| `p_int_calc_type` | IN | Day-count convention for duration and remaining-day checks |
+| `p_work_days` | IN | Y enables NEXT_WORKING_DATE adjustment; other values do not |
+| `p_pymt_day` | IN | Optional preferred day forwarded to ADD_MONTHS_FOR_LOAN |
 
-**Returns:** `Number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER of counting iterations, including initial and terminal dates for a positive-duration interval.
 
-**Dependencies:** `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** GLBL_FAIZ.DAYS_BETWEEN2, NEXT_WORKING_DATE; [add_months_for_loan](#add-months-for-loan). See [Dependency register](dependencies.md).
 
-**Errors:** No explicit business error identified; see [Error Handling](error-handling.md).
+**Errors:** No explicit business error; dependent date computation failures can propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -2041,8 +2197,21 @@ Function get_Plan_Month_Count(p_Start_Date    In Date,
 
 **Description**
 
-Determines the number of paid repayment periods for a loan up to the selected date. The calculation uses the loan document, contract term and payment-plan history to assess paid months. It returns a count, not the total monetary amount repaid.
+Declared as a public function for paid-month counting, but the supplied implementation does not perform that calculation. Its executable behavior must be distinguished from the commented legacy algorithm.
 
+##### 1. Active execution
+
+The first executable statement is R('Salaaaam'). The next statement is RETURN 0. If R raises an exception, the call terminates before returning a value. If R returns normally, the function returns zero. The exact behavior and Oracle error code of R are outside the supplied implementation.
+
+##### 2. Unreachable and inactive logic
+
+A later IF statement referring to the concatenation of P_DOC_NO, P_TERM and P_DATE is positioned after the unconditional RETURN 0 and is not reached on normal execution. The historical paid-plan query is commented out and is not an active implementation. None of the three inputs participates in an executed paid-month calculation.
+
+##### 3. Caller contract
+
+Do not interpret a returned zero as verified evidence that a loan has no paid months. It is a constant in the supplied body, not a result derived from payment history. The method has no active direct payment-plan query, DML or transaction control. It remains part of the public specification and is therefore included in the API inventory.
+
+**Source reference:** supplied LOAN_API Body, beginning at line 3279; active entry at lines 3287–3293; Specification, lines 280–282.
 
 **Signature**
 
@@ -2056,15 +2225,15 @@ function get_plan_paid_month_count(p_doc_no in varchar2,
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document identifier |
-| `p_term` | IN | Supplied `p_term` input (number) |
-| `p_date` | IN | Effective/processing date |
+| `p_doc_no` | IN | Declared loan document identifier; not used by the active calculation path |
+| `p_term` | IN | Declared loan term; not used by the active calculation path |
+| `p_date` | IN | Declared reference date; not used by the active calculation path |
 
-**Returns:** `number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER 0 if R returns normally; otherwise the R exception may propagate. No paid-month count is calculated.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** External R error helper; commented legacy query is not an active dependency. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Invokes R with the literal message Salaaaam before the constant return; no local handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-payment-schedules-and-dates)
 
@@ -3421,8 +3590,35 @@ Function Get_Delay_Int_Rate(p_Loan_Id    In Varchar2,
 
 **Description**
 
-Calculates overdue amounts relevant to penalty assessment for the specified loan and date, with optional special-day treatment. The function considers outstanding overdue principal and interest and applies the requested interest calculation convention when day-weighted processing is needed. The `P_FOR_SPEC_DAYS` flag controls how special-day periods are handled and must be `Y` or `N`; this overload does not accept the guarantee-offset parameters of overload 1.
+Returns an overdue-plan amount for ordinary penalty processing or a day-count-weighted amount for special-day catch-up processing. This four-parameter overload is distinct from the seven-parameter overload that adjusts a supplied overdue balance for guarantees and minimum thresholds.
 
+##### 1. Special-period configuration check
+
+First SELECT FID from LOAN_SPECIAL_DAYS_PR where P_DATE lies inclusively between START_DATE and END_DATE. Multiple matches invoke R with a date-specific error. All other lookup exceptions are suppressed in this block, including NO_DATA_FOUND. The selected FID is not used afterward. Thus this check does not itself determine the calculation mode.
+
+##### 2. Ordinary mode: P_FOR_SPEC_DAYS = N
+
+Select open rows in LOAN_PAYMENT_PLAN for the document, joined by ACC_TYPE to LOAN_ACC_TYPES_PR, with HAS_PAYMENT_PLAN_YN = 'Y' and group OVD_MAIN or OVD_INT. Require PLAN_DATE <= P_DATE.
+
+Exclude a row if there exists a special-days record for which both PLAN_DATE and P_DATE lie between START_DATE and END_DATE + 1, inclusive. This excludes overdue obligations originating within that interval while the processing date is also within the extended interval.
+
+Sum outstanding amounts (NVL(PAYMENT_AMOUNT,0) - NVL(PAID_AMOUNT,0)), defaulting to zero. The interest convention parameter is not used in this branch.
+
+##### 3. Special-day mode: P_FOR_SPEC_DAYS = Y
+
+Use the same document, open-plan and account-group conditions. Join each eligible installment to special-days records where its PLAN_DATE lies between START_DATE and END_DATE, inclusive, and P_DATE = END_DATE + 2.
+
+For each matching row, multiply its outstanding amount by GLBL_FAIZ.DAY_COUNT_BASIS_NEW with STARTDATE = installment PLAN_DATE, ENDDATE = special-period END_DATE + 1 and BASIS = P_INT_CALC_TYPE. Sum these weighted values and default to zero. This query does not select all earlier overdue installments; it targets obligations dated within the matching special period. Multiple matching period rows may contribute multiple terms; the initial overlap check tests the processing date rather than these installment-to-period joins.
+
+##### 4. Illustrative timeline
+
+Suppose a special period runs from 10 June to 12 June and an eligible overdue installment dated 11 June has 1,000 outstanding. In ordinary mode it is excluded on 12 and 13 June under the extended-period predicate. In special mode on 14 June, the contribution is 1,000 × the day-count fraction returned for 11–13 June. If the helper returns 2/365, the illustrative contribution is approximately 5.47945. The function does not multiply this value by a contractual penalty rate or round it to cents.
+
+##### 5. Return, errors and effects
+
+For both modes, return GREATEST(0,aggregate). Any selector other than exact Y or N (including NULL) reaches the ELSE branch and invokes R. No direct DML, COMMIT or ROLLBACK. Main-query and day-count-service errors are not caught locally.
+
+**Source reference:** supplied LOAN_API Body, lines 3175–3234; Specification, lines 266–270.
 
 **Signature**
 
@@ -3439,15 +3635,15 @@ Function get_amount_for_pen_calc(p_doc_no        In Varchar2,
 | Parameter | Mode | Meaning |
 |---|---|---|
 | `p_doc_no` | IN | Loan document identifier |
-| `P_date` | IN | Effective/processing date |
-| `p_for_spec_days` | IN | Supplied `p_for_spec_days` input (varchar2) |
-| `p_int_calc_type` | IN | Supplied `p_int_calc_type` input (varchar2) |
+| `P_date` | IN | Processing date used for plan eligibility and special-period timing |
+| `p_for_spec_days` | IN | N for ordinary amount; Y for weighted special-period catch-up |
+| `p_int_calc_type` | IN | Convention passed to DAY_COUNT_BASIS_NEW in Y mode |
 
-**Returns:** `Number` result; interpretation follows the documented purpose and source processing.
+**Returns:** NUMBER nonnegative ordinary outstanding amount or special-day-weighted aggregate, according to mode.
 
-**Dependencies:** `GLBL_FAIZ` · [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PAYMENT_PLAN, LOAN_ACC_TYPES_PR, LOAN_SPECIAL_DAYS_PR, GLBL_FAIZ.DAY_COUNT_BASIS_NEW; [seven-parameter overload](#get-amount-for-pen-calc-1). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified business/error conditions](error-handling.md).
+**Errors:** Multiple special-period matches in initial check or invalid mode invoke R; other initial lookup errors are ignored. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Domain](#domain-interest-penalties-and-rates)
 
