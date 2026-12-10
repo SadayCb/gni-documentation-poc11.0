@@ -10,17 +10,17 @@
 | Source | Supplied package specification and body |
 | Public methods | **27: 18 procedures, 9 functions** |
 | Implementation | 6,493-line body (includes private helpers) |
-| Review status | Source-backed draft; confirm deployed code before release |
+| Review status | All 27 public methods deeply documented; signatures and parameter tables reconciled to current supplied Specification; Oracle runtime validation pending |
 
 ## Documentation
 
 | Page | Description |
 |---|---|
-| [Workflows](workflows.md) | Visual tranche lifecycle, payments, interest and recovery |
-| [Data Model](data-model.md) | Tranche/plan/history/configuration tables and relationships |
-| [Dependencies](dependencies.md) | Shared APIs, KRD2204, product and account configuration |
-| [API Reference](api-reference.md) | Every public signature, implementation summary, data access, validations, source location |
-| [Error Handling](error-handling.md) | Common business validations and operational caveats |
+| [Workflows](workflows.md) | Nine source-observed workflows, including allocation, conversion and recovery |
+| [Data Model](data-model.md) | 30 named object candidates across 27 public bodies and five private helpers |
+| [Dependencies](dependencies.md) | 12 qualified components, observed members and public entry points |
+| [API Reference](api-reference.md) | All 27 signatures, detailed business rules, examples, transaction boundaries and source references |
+| [Error Handling](error-handling.md) | 27 public error summaries, tranche diagnostic codes and transaction boundaries |
 
 ## Functional areas
 

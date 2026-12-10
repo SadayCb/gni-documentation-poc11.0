@@ -2,90 +2,90 @@
 
 [← Back to Overview](README.md)
 
-## Purpose and scope
+## Coverage and interpretation
 
-This register summarizes the main data objects used in the supplied `GAIA.LOAN_TRANCHE_API` package specification and body, including objects accessed through private helpers that support the 27 public API entries. It explains **business roles and observable data access**, not the physical database schema. It is deliberately a *selected principal-object register*, not an exhaustive list of all SQL references, triggers or external package effects.
+The supplied current 6,493-line Body was scanned across all **27 public bodies (18 procedures, 9 functions)** and five top-level private helpers. This selected lexical register contains **30 named object candidates** with active references. It is not Oracle metadata or a complete SQL parser. Comments and string literals are excluded; dynamic SQL, delegated writes, triggers, synonyms and underlying view objects require separate review.
 
-**Access legend:** `READ` denotes observed query access; `WRITE` denotes DML such as insert, update or delete in the package or its direct internal helpers. Both labels indicate possible operations, not a guarantee that every linked public method performs each access. Changes delegated to `LOAN_API`, KRD2204 or triggers are not included as direct writes here.
+R = detected FROM/JOIN or comma join; I = INSERT; U = UPDATE; D = DELETE; M = MERGE; Ref = named reference without a recognized direct SQL verb (including declarations or unrecognized query syntax). GAIA-qualified and unqualified names are grouped. Codes are possible direct operations, not unconditional runtime effects. Nested helper code is included with its containing method.
 
-## Database access overview
+## Object-to-method register
 
-| Measure | Documentation scope |
-|---|---|
-| Public API declarations | 27 (18 procedures, 9 functions) |
-| Principal objects listed below | 20 |
-| Business object groups | 4 |
-| Physical primary/foreign keys | Not independently verified; database DDL required |
+| Object | Role | Active references / access |
+|---|---|---|
+| `CS_ACCOUNT` | Loan accounting balances and posting coordinates | [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R); [get_ovd_date](api-reference.md#get-ovd-date) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `CREATE_SCHEDULE_PARAMETRS` | Request record type for schedule changes | [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (Ref); [do_tranche_operation](api-reference.md#do-tranche-operation) (Ref) |
+| `DUAL` | Oracle one-row query source | [do_int_calculation](api-reference.md#do-int-calculation) (R); [create_tranche](api-reference.md#create-tranche) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `EOD_PROGRAMS_EXCEPTION` | Source-observed configuration or supporting object | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [do_int_calculation](api-reference.md#do-int-calculation) (R) |
+| `GLBL_TRANSACTION` | Source-observed configuration or supporting object | [ovd_amount_correction](api-reference.md#ovd-amount-correction) (Ref); [do_create_tranche](api-reference.md#do-create-tranche) (R); [do_int_calculation](api-reference.md#do-int-calculation) (Ref) |
+| `GL_SEGMENT_DEFINE` | Source-observed configuration or supporting object | [do_int_calculation](api-reference.md#do-int-calculation) (R) |
+| `KRD_ODEME_PLAN` | Base repayment header | [do_payment_plan_creation](api-reference.md#do-payment-plan-creation), [do_tranche_operation](api-reference.md#do-tranche-operation) via GET_LOAN_SCHE_INFO (R); [do_merge_tranche](api-reference.md#do-merge-tranche) (R); [create_tranche](api-reference.md#create-tranche) (R); [do_payment_plan_creation](api-reference.md#do-payment-plan-creation) (Ref); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `KRD_TEKLIF_DETAY` | Contract state, rate and product | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_create_tranche](api-reference.md#do-create-tranche) (R); [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R); [get_loan_info](api-reference.md#get-loan-info) (R); [do_merge_tranche](api-reference.md#do-merge-tranche) (R); [do_payment_plan_creation](api-reference.md#do-payment-plan-creation) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [get_ovd_date](api-reference.md#get-ovd-date) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `KRD_TESIS` | Facility/account data | [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R) |
+| `LOAN_ACC_TYPES_PR` | Source-observed configuration or supporting object | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R); [get_pen_info_for_calc](api-reference.md#get-pen-info-for-calc) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R); [get_Annuity_Amount](api-reference.md#get-annuity-amount) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [get_plan_payment_amount](api-reference.md#get-plan-payment-amount) (R); [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R); [get_ovd_date](api-reference.md#get-ovd-date) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_ACC_TYPE_MAPPING` | Source-observed configuration or supporting object | [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_CATEGORY` | Operation-linked category data | [delete_tranche](api-reference.md#delete-tranche) (D) |
+| `LOAN_INT_CALC_PARAMETERS` | Source-observed configuration or supporting object | [do_int_calculation](api-reference.md#do-int-calculation) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_OVERDUE_MAPPING` | Source-observed configuration or supporting object | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) (R) |
+| `LOAN_SCHEDULE_TYPES` | Source-observed configuration or supporting object | [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_SCHEDULE_UPDATE_TYPES` | Source-observed configuration or supporting object | [do_tranche_operation](api-reference.md#do-tranche-operation) (R) |
+| `LOAN_STOP_RATIO_INFO` | Source-observed configuration or supporting object | [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R) |
+| `LOAN_TEMPORARY_PAYMENT_PLAN` | Plan-replacement workspace | [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R/I/U/D) |
+| `LOAN_TRANCHE_INFO` | Tranche master, dates and ten balance buckets | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [do_int_calculation](api-reference.md#do-int-calculation) via PEN_MAIN_CORRECTION (U); [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [create_tranche_history](api-reference.md#create-tranche-history) (U); [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (R/U); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) (Ref); [do_int_calculation](api-reference.md#do-int-calculation) (R); [apex_krd2204_2_view](api-reference.md#apex-krd2204-2-view) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via APEX_KRD2204_2_PIVOT_VIEW (Ref); [table_log_operation](api-reference.md#table-log-operation) (R/I/D); [do_merge_tranche](api-reference.md#do-merge-tranche) (R); [create_tranche](api-reference.md#create-tranche) (R/I); [delete_tranche](api-reference.md#delete-tranche) (D); [do_payment_plan_creation](api-reference.md#do-payment-plan-creation) (R/U); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R/U); [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R); [do_tranche_operation](api-reference.md#do-tranche-operation) (R); [get_ovd_date](api-reference.md#get-ovd-date) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_TRANCHE_INFO_LOG` | Master snapshots | [table_log_operation](api-reference.md#table-log-operation) (R/I); [do_delete_operation](api-reference.md#do-delete-operation) (R) |
+| `LOAN_TRANCHE_OPERATION_HISTORY` | Signed tranche movements | [do_int_calculation](api-reference.md#do-int-calculation) via PEN_MAIN_CORRECTION (R/U); [create_tranche_history](api-reference.md#create-tranche-history) (I/D); [do_int_calculation](api-reference.md#do-int-calculation) (R); [create_tranche](api-reference.md#create-tranche) (I); [delete_tranche](api-reference.md#delete-tranche) (D); [do_delete_operation](api-reference.md#do-delete-operation) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_TRANCHE_OVERDUE_TRANSIT_QUEUE` | Prepared transition movements | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R/I/D); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) (R) |
+| `LOAN_TRANCHE_PARAMETERS` | Creation, term and merge configuration | [create_tranche](api-reference.md#create-tranche) (R) |
+| `LOAN_TRANCHE_PAYMENT_PLAN` | Scheduled and settled installments | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R/I/U); [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) (I/U); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) (R/I/U); [get_pen_info_for_calc](api-reference.md#get-pen-info-for-calc) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R); [get_Annuity_Amount](api-reference.md#get-annuity-amount) (R); [table_log_operation](api-reference.md#table-log-operation) (R/I/D); [do_merge_tranche](api-reference.md#do-merge-tranche) (R/I/U/D); [create_tranche](api-reference.md#create-tranche) (R/I/U/D); [delete_tranche](api-reference.md#delete-tranche) (D); [do_payment_plan_creation](api-reference.md#do-payment-plan-creation) (I); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R/I/U/M); [get_plan_payment_amount](api-reference.md#get-plan-payment-amount) (R); [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R/I/D); [get_ovd_date](api-reference.md#get-ovd-date) (R); [get_Pym_Startdate](api-reference.md#get-pym-startdate) (R); [get_plan_error](api-reference.md#get-plan-error) (R) |
+| `LOAN_TRANCHE_PAYMENT_PLAN_LOG` | Plan snapshots | [table_log_operation](api-reference.md#table-log-operation) (R/I); [do_delete_operation](api-reference.md#do-delete-operation) (R) |
+| `LOAN_TRANCHE_PERIODS` | Configured date rules | [get_ovd_trs_oper_type](api-reference.md#get-ovd-trs-oper-type) (Ref); [calculate_date](api-reference.md#calculate-date) (R) |
+| `LOAN_TRANCHE_TYPES` | Allocation priority | [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) (R) |
+| `ODEME_PLAN_TMP` | Generated installment workspace | [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_merge_tranche](api-reference.md#do-merge-tranche) (R); [create_tranche](api-reference.md#create-tranche) (R); [do_payment_plan_creation](api-reference.md#do-payment-plan-creation) (R/I/D); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [do_tranche_operation](api-reference.md#do-tranche-operation) via UPDATE_PAYMENT_PLAN (R/D) |
+| `PKRD_ODETIP_PR` | Source-observed configuration or supporting object | [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R) |
+| `PKRD_TURKOD_PR` | Source-observed configuration or supporting object | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) via PREPARE_LOANS_FOR_OVD_TRS (R); [ovd_amount_correction](api-reference.md#ovd-amount-correction) (R); [do_int_calculation](api-reference.md#do-int-calculation) (R); [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) (R); [get_ovd_date](api-reference.md#get-ovd-date) (R) |
+
+## Logical relationships
 
 ```mermaid
 flowchart LR
- T[GAIA.LOAN_TRANCHE_API] --> L[Loan and product configuration]
- T --> P[Tranche balances and plans]
- T --> A[Overdue and account rules]
- T --> H[History and recovery]
+  L["KRD_TEKLIF_DETAY"] -->|"SENED_NO / DOC_NO"| T["LOAN_TRANCHE_INFO"]
+  T -->|"DOC_NO / TRANCHE_NO"| P["LOAN_TRANCHE_PAYMENT_PLAN"]
+  T -->|"TRANCHE_NO"| H["LOAN_TRANCHE_OPERATION_HISTORY"]
+  T --> S["LOAN_TRANCHE_INFO_LOG"]
+  P --> Q["LOAN_TRANCHE_PAYMENT_PLAN_LOG"]
+  F["GLBL_TRANSACTION"] -->|"TX_FID"| H
+  A["CS_ACCOUNT"] -. "Loan-wide reconciliation" .-> T
 ```
 
-*Arrows represent business data areas, not physical foreign-key relationships.*
+The associations are source-observed; physical keys, cardinalities and constraints are not verified.
 
-## Object inventory by business domain
+## Mutation and recovery boundaries
 
-### Loan master and product configuration
+| Area | Source-observed effect |
+|---|---|
+| Creation and merge | [create_tranche](api-reference.md#create-tranche); [do_merge_tranche](api-reference.md#do-merge-tranche): live balances, history, plan generation and snapshots |
+| History | [create_tranche_history](api-reference.md#create-tranche-history): I/U insert, D deletes, signed balance changes in all modes |
+| Snapshot | [table_log_operation](api-reference.md#table-log-operation): delete scoped live rows and restore explicit columns; absent snapshot not independently rejected; plan FID and grace flag not explicitly restored |
+| Payment | [do_tranche_operation](api-reference.md#do-tranche-operation): private helper replaces current tranche plan from document-scoped temporary rows, then history applies signed movements |
+| Interest and transit | [do_int_calculation](api-reference.md#do-int-calculation); [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation): tranche history and loan-level accounting delegates |
+| Reversal | [do_delete_operation](api-reference.md#do-delete-operation): restore logs, negate interest-history movements, then [delete_tranche](api-reference.md#delete-tranche) by operation FID |
+| Control | [get_plan_error](api-reference.md#get-plan-error): compare master/history, accounting/tranche totals and plan balances; no direct repairs |
 
-| Object | Observed access | Role in tranche processing | Related public API |
-|---|---|---|---|
-| `KRD_TEKLIF_DETAY` | READ, WRITE | Loan identity, contract, maturity, tranche flag, rates and conversion state. | [do_create_tranche](api-reference.md#do-create-tranche), [ovd_amount_correction](api-reference.md#ovd-amount-correction), [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) |
-| `KRD_ODEME_PLAN` | READ | Base repayment schedule used in tranche merge and conversion. | [do_merge_tranche](api-reference.md#do-merge-tranche), [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion) |
-| `KRD_TESIS` | READ | Loan facility/account information selected in range-interest processing. | [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) |
-| `PKRD_TURKOD_PR` | READ | Product-level overdue thresholds, grace rules and schedule settings. | [get_ovd_date](api-reference.md#get-ovd-date), [ovd_amount_correction](api-reference.md#ovd-amount-correction) |
-| `PKRD_ODETIP_PR` | READ | Pending product schedule-conversion mapping. | [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion), [ovd_amount_correction](api-reference.md#ovd-amount-correction) |
+## Target database checks
 
-### Tranches and repayment schedules
-
-| Object | Observed access | Role in tranche processing | Related public API |
-|---|---|---|---|
-| `LOAN_TRANCHE_INFO` | READ, WRITE | Per-tranche identifiers, dates and signed MAIN/INT/OVD/TRS/PEN amount buckets. | [create_tranche_history](api-reference.md#create-tranche-history), [create_tranche](api-reference.md#create-tranche), [do_merge_tranche](api-reference.md#do-merge-tranche) |
-| `LOAN_TRANCHE_PAYMENT_PLAN` | READ, WRITE | Due/paid balances by account type and tranche; overdue/transit dates and closing state. | [get_plan_payment_amount](api-reference.md#get-plan-payment-amount), [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches), [ovd_amount_correction](api-reference.md#ovd-amount-correction) |
-| `ODEME_PLAN_TMP` | READ, WRITE | Temporary generated schedule rows consumed during tranche correction and schedule creation. | [ovd_amount_correction](api-reference.md#ovd-amount-correction), [create_tranche](api-reference.md#create-tranche) |
-| `LOAN_SCHEDULE_TYPES` | READ | Schedule type and payment/grace-period configuration. | [do_payment_plan_conversion](api-reference.md#do-payment-plan-conversion), [ovd_amount_correction](api-reference.md#ovd-amount-correction) |
-
-### Overdue, interest and account rules
-
-| Object | Observed access | Role in tranche processing | Related public API |
-|---|---|---|---|
-| `LOAN_TRANCHE_OVERDUE_TRANSIT_QUEUE` | READ, WRITE | Working list of classified OVERDUE/TRANSIT movements; populated by a private helper. | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) |
-| `LOAN_ACC_TYPES_PR` | READ | Account groups, plan eligibility and allocation settings. | [get_plan_payment_amount](api-reference.md#get-plan-payment-amount), [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) |
-| `LOAN_TRANCHE_TYPES` | READ | Tranche ordering and payment priority configuration. | [distribute_payments_between_tranches](api-reference.md#distribute-payments-between-tranches) |
-| `LOAN_TRANCHE_PERIODS` | READ | Period and date calculation rules. | [calculate_date](api-reference.md#calculate-date) |
-| `LOAN_TRANCHE_PARAMETERS` | READ | Tranche term/type limits and creation configuration. | [create_tranche](api-reference.md#create-tranche) |
-| `CS_ACCOUNT` | READ | Loan-linked bank account balances and posting account selection; actual posting delegated to LOAN_API. | [ovd_amount_correction](api-reference.md#ovd-amount-correction), [do_int_calculation_by_range](api-reference.md#do-int-calculation-by-range) |
-| `EOD_PROGRAMS_EXCEPTION` | READ | Configured exclusions from certain batch selection flows. | [do_overdue_transit_operation](api-reference.md#do-overdue-transit-operation) |
-
-### Transaction history and recovery
-
-| Object | Observed access | Role in tranche processing | Related public API |
-|---|---|---|---|
-| `LOAN_TRANCHE_OPERATION_HISTORY` | READ, WRITE | Tranche-level transaction amount deltas and reversal basis. | [create_tranche_history](api-reference.md#create-tranche-history), [do_delete_operation](api-reference.md#do-delete-operation) |
-| `LOAN_TRANCHE_INFO_LOG` | READ, WRITE | Transaction-linked snapshots of tranche state. | [table_log_operation](api-reference.md#table-log-operation), [do_delete_operation](api-reference.md#do-delete-operation) |
-| `LOAN_TRANCHE_PAYMENT_PLAN_LOG` | READ, WRITE | Transaction-linked snapshots of plan rows for restoration. | [table_log_operation](api-reference.md#table-log-operation), [do_delete_operation](api-reference.md#do-delete-operation) |
-| `GLBL_TRANSACTION` | READ | Transaction lookup and tranche execution correlation. | [do_create_tranche](api-reference.md#do-create-tranche), [do_delete_operation](api-reference.md#do-delete-operation) |
-
-## Key logical joins
-
-```mermaid
-erDiagram
- KRD_TEKLIF_DETAY ||--o{ LOAN_TRANCHE_INFO : doc_no
- LOAN_TRANCHE_INFO ||--o{ LOAN_TRANCHE_PAYMENT_PLAN : tranche_no
- LOAN_TRANCHE_INFO ||--o{ LOAN_TRANCHE_OPERATION_HISTORY : tranche_no
- GLBL_TRANSACTION ||--o{ LOAN_TRANCHE_OPERATION_HISTORY : tx_fid
+```sql
+SELECT owner, object_name, object_type, status
+FROM all_objects
+WHERE owner = :schema_name
+  AND object_name IN ('LOAN_TRANCHE_INFO',
+                      'LOAN_TRANCHE_PAYMENT_PLAN',
+                      'LOAN_TRANCHE_OPERATION_HISTORY',
+                      'LOAN_TRANCHE_INFO_LOG',
+                      'LOAN_TRANCHE_PAYMENT_PLAN_LOG',
+                      'LOAN_TEMPORARY_PAYMENT_PLAN',
+                      'ODEME_PLAN_TMP')
+ORDER BY object_name, object_type;
 ```
 
-These are observed logical associations, **not** verified foreign-key declarations. `doc_no` generally selects a loan, `tranche_no` identifies a tranche, and `tx_fid` ties log/history operations to a transaction. Tranche creation updates master/plan rows; interest and overdue operations update balances and history; recovery reads `_LOG` state and historical movements.
-
-## Reading this register
-
-- A linked method is a representative entry point, not an exhaustive caller list. Internal routines may perform the actual SQL.
-- Logical joins in the diagram do not establish database constraints, cardinalities or unique identifiers.
-- Account postings may occur through `LOAN_API.do_journal_entry`; distinguish these from direct writes to tranche tables.
-- Validate table/view/synonym types and constraints against the deployed schema before treating this as a physical ERD.
+Use ALL_TAB_COLUMNS, ALL_CONSTRAINTS and ALL_CONS_COLUMNS to verify keys, snapshot positional compatibility and temporary-table isolation. No target database DDL or DML execution was available.
 
 [← Back to Overview](README.md)
