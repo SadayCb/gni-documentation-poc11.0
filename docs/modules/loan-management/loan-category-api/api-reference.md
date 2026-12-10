@@ -291,7 +291,52 @@ procedure apply_court_decision(p_contract_no in varchar2, p_txfid in number);
 
 **Description**
 
-Inserts a debit/credit entry record into `LOAN_COURT_DECISION_ACCOUNTING_INFO`, keyed by the court-decision transaction and recording debit/credit account and subaccount, transaction amount, local-currency amount and description. This stages accounting details for subsequent retrieval; it does not itself post a GL journal.
+Persists one court-decision accounting-detail record containing debit and credit account coordinates, amounts and description, then commits. This is a staging/persistence helper; it does not construct or post a general-ledger journal itself.
+
+##### 1. Input and package context
+
+The public interface accepts a transaction FID, two account/subaccount pairs, one amount, an optional local-currency amount and a description. There is no document-number parameter. The document is obtained from the private package-level G_DOC_NO, declared as VARCHAR2(50) without an initializer at Body line 5.
+
+A full exact-name search of the supplied current Body finds G_DOC_NO only at its declaration and in this INSERT. No assignment or setter is present in the supplied Specification or active Body. Thus the supplied implementation does not establish a populated document context for this procedure; the uninitialized package variable is NULL. The physical INSERT outcome depends on the target schema and triggers. In particular, a later FILL_ACC_TAB lookup requires a usable document value. This is a source observation, not a verified database defect.
+
+##### 2. Persist the accounting record
+
+Insert exactly one row into GAIA.LOAN_COURT_DECISION_ACCOUNTING_INFO using the explicit mapping below.
+
+| Target column | Source |
+|---|---|
+| FID | NULL |
+| DOC_NO | G_DOC_NO |
+| DR_ACC | P_DR_ACC |
+| DR_SUB | P_DR_SUB |
+| CR_ACC | P_CR_ACC |
+| CR_SUB | P_CR_SUB |
+| AMOUNT | P_AMOUNT |
+| AMOUNT_LC | P_AMOUNT_LC |
+| TX_FID | P_TX_FID |
+| LDESC | P_DESC |
+
+The procedure does not generate FID itself, allocate a transaction identifier, or resolve account/branch/currency information. FID and DOC_NO behavior on insertion must be checked against deployed defaults, constraints and triggers. No conversion, rounding, ABS or NVL is applied to either amount. Omission of P_AMOUNT_LC uses its declared NULL default.
+
+No explicit mandatory-input check, account lookup, positive-amount restriction, duplicate check or existing-row UPDATE appears. Repeated invocations with the same transaction/account values attempt separate INSERTs; database constraints can affect this behavior.
+
+##### 3. Accounting interpretation
+
+A single staged row represents one debit/credit pair with a common transaction amount and a common optional local amount. For example, a supplied amount of 100 and local amount of 170 are stored as those two values without recalculating an exchange rate. If the local amount is omitted, the helper passes NULL into the INSERT rather than deriving 170. These illustrative values do not imply any actual account currency or valid GL mapping.
+
+The record stores neither an independent debit/credit amount for each side nor separate branch values. The [fill_acc_tab](#fill-acc-tab) reader derives both branch values from the linked loan and copies the shared stored amounts to both sides. Any later currency conversion or actual accounting operation belongs to the caller and its posting service.
+
+##### 4. Commit and failure boundary
+
+Immediately after the INSERT, execute COMMIT. No autonomous-transaction pragma is declared in this routine. Therefore the explicit COMMIT can commit other pending changes in the same session transaction, not just this inserted row, and a subsequent caller rollback cannot undo already committed changes. A failing INSERT prevents reaching this explicit commit; there is no local exception handler or ROLLBACK.
+
+The helper does not call LOAN_API.DO_JOURNAL_ENTRY, create loan-operation history or change court-decision processing status. Successful persistence does not establish a successful journal or loan settlement.
+
+##### 5. Integration and source scope
+
+The supplied current Body contains the definitions of INST_ACCOUNTING_DATA and FILL_ACC_TAB but no direct call sites for these names, including within APPLY_COURT_DECISION, based on exact-name search. Their shared staging-table relationship is source-observed; an external caller sequence is not established. Review actual callers, package context and table metadata before relying on this interface.
+
+**Source reference:** current LOAN_CATEGORY_API Body lines 5 and 9763–9794; Specification lines 40–47.
 
 **Signature**
 
@@ -303,18 +348,18 @@ procedure inst_accounting_data(p_tx_fid in number, p_dr_acc in number, p_dr_sub 
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier used for history or accounting linkage. |
-| `p_dr_acc` | IN | Debit account number. |
-| `p_dr_sub` | IN | Debit subaccount number. |
-| `p_cr_acc` | IN | Credit account number. |
-| `p_cr_sub` | IN | Credit subaccount number. |
-| `p_amount` | IN | Transaction-currency accounting amount. |
-| `p_amount_lc` | IN | Local-currency accounting amount, if supplied. |
-| `p_desc` | IN | Accounting-entry description. |
+| `p_tx_fid` | IN | Caller-supplied transaction FID stored in TX_FID; no allocation or validation here |
+| `p_dr_acc` | IN | Debit account number copied directly to DR_ACC |
+| `p_dr_sub` | IN | Debit subaccount number copied directly to DR_SUB |
+| `p_cr_acc` | IN | Credit account number copied directly to CR_ACC |
+| `p_cr_sub` | IN | Credit subaccount number copied directly to CR_SUB |
+| `p_amount` | IN | Common transaction amount stored unchanged in AMOUNT |
+| `p_amount_lc` | IN | Common local-currency amount stored unchanged; omitted argument defaults to NULL |
+| `p_desc` | IN | Description stored in LDESC without local transformation |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GAIA.LOAN_COURT_DECISION_ACCOUNTING_INFO; private G_DOC_NO package variable; related reader [fill_acc_tab](#fill-acc-tab). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** No local business validation or exception handler; DML and commit failures propagate. Document population and target schema behavior are not established. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-court-decisions-and-accounting)
 
@@ -325,7 +370,55 @@ procedure inst_accounting_data(p_tx_fid in number, p_dr_acc in number, p_dr_sub 
 
 **Description**
 
-Selects saved court-decision accounting records by `p_tx_fid`, resolves loan/customer context as required, and maps each row into `LOAN_API.G_ENTRIES_LIST_REC`. Returns the assembled `LOAN_API.G_ENTRIES_LIST_TAB` via the OUT parameter for later journal posting.
+Reads saved court-decision accounting rows for one transaction FID and converts each into a LOAN_API.G_ENTRIES_LIST_REC debit/credit record. It returns a collection through an OUT parameter; it does not perform posting.
+
+##### 1. Initialize and select transaction rows
+
+Create an initialized empty local LOAN_API.G_ENTRIES_LIST_TAB and call DELETE on that local collection before processing. Read GAIA.LOAN_COURT_DECISION_ACCOUNTING_INFO using the sole predicate TX_FID = P_TX_FID.
+
+No document filter, positive-amount restriction, status check, DISTINCT, aggregation or ORDER BY is present. Every matching row is processed independently; the output order is not guaranteed by the query. NULL transaction input does not act as a wildcard.
+
+##### 2. Resolve loan branch for each row
+
+For each staged record, SELECT * INTO a KRD_TEKLIF_DETAY%ROWTYPE using SENED_NO = the staged DOC_NO. Exactly one matching loan is required for every selected record. There is no active-loan, product, customer or account-status condition and no lookup against CS_ACCOUNT to resolve the actual branch of either account.
+
+Both DR_BRANCH_ID and CR_BRANCH_ID are assigned the same loan SUBE_KOD. The source does not derive one branch per staged account. Missing or NULL document, unmatched contract or multiple matching contract records can fail the scalar lookup. No local exception handler converts such errors into skipped entries.
+
+##### 3. Map the staged accounting pair
+
+| Collection field | Assigned source |
+|---|---|
+| DR_BRANCH_ID / CR_BRANCH_ID | KRD_TEKLIF_DETAY.SUBE_KOD |
+| DR_ACCOUNT_NO / DR_ACCOUNT_SUB | Stored DR_ACC / DR_SUB |
+| CR_ACCOUNT_NO / CR_ACCOUNT_SUB | Stored CR_ACC / CR_SUB |
+| DR_AMOUNT / CR_AMOUNT | Stored AMOUNT |
+| DR_AMOUNT_LC / CR_AMOUNT_LC | Stored AMOUNT_LC |
+| DR_CUST_TYPE / CR_CUST_TYPE | NULL |
+| DR_PERIOD_ID / CR_PERIOD_ID | NULL |
+| DR_PRODUCT_ID / CR_PRODUCT_ID | NULL |
+| DR_DESC / CR_DESC | Stored LDESC |
+
+The procedure copies the common amount to both sides without conversion, rounding, sign change or a minimum-value rule. A NULL local amount remains NULL in both collection fields. Account currencies, GL segment values and the actual accounting validity are not checked here.
+
+Extend the collection once per row and assign the populated record to its last element. There is no merge or deduplication of rows with identical account coordinates. Repeated records remain separate entries.
+
+For example, assume two staged rows with amounts 100 and 25, each linked to a uniquely matching loan in branch 10. The resulting collection contains two records, each with branch 10 on both sides and equal stored debit/credit amounts of 100 and 25 respectively. It does not return one aggregated record of 125. The example is illustrative rather than a database execution result.
+
+##### 4. Output contract and empty-result behavior
+
+Assign the local collection to P_ACC_TAB only after the loop completes normally. With no matching transaction rows the result is an initialized empty collection, not an application error or an automatically posted zero transaction. With N matching rows and successful loan lookups, the result contains N records. A lookup failure during iteration prevents normal completion of the output assignment; partial records must not be treated as a successful result.
+
+##### 5. Relationship to journal processing
+
+The collection type is shared with [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry), which separately stages journal records, derives local currency amounts when necessary and optionally posts them. FILL_ACC_TAB does not invoke that method. Passing the returned collection to a posting routine is a potential integration pattern, not an observed active call chain in the supplied category package.
+
+The related [inst_accounting_data](#inst-accounting-data) inserts and commits into the same staging table but relies on private G_DOC_NO; its document population must be established before assuming that its rows can be read successfully by this helper. Exact-name search found no direct internal call to FILL_ACC_TAB in the current Body.
+
+##### 6. Transaction and error boundary
+
+No direct DML, explicit COMMIT, ROLLBACK, transaction-FID allocation or local exception handler. Scalar lookup errors, collection errors and other SQL failures propagate. The method does not delete or mark accounting-detail rows as processed; repeated calls can return the same rows. Source rows, physical schema, actual caller behavior and successful journal posting require Oracle verification.
+
+**Source reference:** current Body lines 9796–9835; Specification lines 48–49.
 
 **Signature**
 
@@ -337,12 +430,12 @@ procedure fill_acc_tab(p_tx_fid in number, p_acc_tab out loan_api.g_entries_list
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_tx_fid` | IN | Transaction identifier used for history or accounting linkage. |
-| `p_acc_tab` | OUT | OUT: collection of loan journal entry records. |
+| `p_tx_fid` | IN | Exact transaction FID used to select all associated staged rows; NULL is not a wildcard |
+| `p_acc_tab` | OUT | OUT initialized LOAN_API.G_ENTRIES_LIST_TAB, one debit/credit record per matching row on successful completion |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** GAIA.LOAN_COURT_DECISION_ACCOUNTING_INFO, KRD_TEKLIF_DETAY, LOAN_API.G_ENTRIES_LIST_REC, LOAN_API.G_ENTRIES_LIST_TAB; related [inst_accounting_data](#inst-accounting-data) and [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Missing or duplicate loan lookup rows raise NO_DATA_FOUND or TOO_MANY_ROWS; other SQL/collection errors propagate. Empty selection returns an empty collection. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-court-decisions-and-accounting)
 
