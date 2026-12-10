@@ -265,7 +265,7 @@ procedure set_charge_off_status(p_param_code in varchar2 default null, p_doc_no 
 
 Processes pending court-decision rows and prepares loan debt corrections, accounting entries and category-related operations. The implementation has decision-type and product-specific paths; it is not a universal write-off formula.
 
-**Review status:** Partial deep review — phases 5.1–5.3 completed against the current supplied Body (lines 19–1696, plus the shared IBS accessor). The special ED product branch, DD branch, category exceptions and common posting/finalization paths remain to be expanded. The sections below describe entry preparation and the standard ED branch only; a prepared entry is not evidence of a posted journal.
+**Review status:** Partial deep review — phases 5.1–5.4 completed against the current supplied Body (lines 19–5974, plus the shared IBS accessor). Standard and commercial ED branches and their shared category registration are documented below. DD, remaining category/product exceptions and common posting/finalization remain to be expanded. Prepared entries are not evidence of a posted journal.
 
 ##### 1. Batch identity and pending decision selection
 
@@ -360,7 +360,7 @@ Set L_PACKNUMBER to 321. Build L_LOAN_AMOUNT as ABS of the signed sum of the fol
 
 The absolute value surrounds the complete signed sum, not each individual bucket. The legal amounts are converted before summing. Partner legal-part principal is handled later in entry preparation but is not explicitly included in this exposure expression.
 
-Resolve GNI product codes for IBS codes 1, 30 and 45 through OAPI_CORE.GETGNIPRODUCTCODE with product type KRD. The standard branch is taken when URUN_KOD is not in the three resolved codes (each NULL normalized to 0). The alternative branch starting at Body line 1700 handles the mapped products and is not yet deeply documented. The actual deployed mapped product IDs require configuration verification.
+Resolve GNI product codes for IBS codes 1, 30 and 45 through OAPI_CORE.GETGNIPRODUCTCODE with product type KRD. The standard branch is taken when URUN_KOD is not in the three resolved codes (each NULL normalized to 0). The alternative branch starting at Body line 1700 handles the mapped products and is detailed in sections 12–19. The actual deployed mapped product IDs require configuration verification.
 
 ##### 8. Standard ED: establish correction difference
 
@@ -420,7 +420,166 @@ Example: assuming a remaining difference 70, OVD_MAIN balance magnitude 50 and M
 
 The reviewed range contains no final assertion that the difference is zero or that the sum of staged corrections reconciles to the adjusted debt. Several exposure buckets have no corresponding separate standard correction group in this range (for example FROZEN_INT_AMOUNT and MAIN_TRS_AMOUNT). Later stages will be checked before drawing conclusions about complete procedure behavior.
 
-**Reviewed source (partial):** current Body lines 19–1696, 9536–9617; Specification lines 5–6. Further review starts at Body line 1700.
+##### 12. Commercial ED: product scope and second debt adjustment
+
+The ELSE branch at line 1700 applies when the preceding NOT IN condition for the three mapped IBS product codes is not TRUE. The source comment identifies these as commercial products; actual product identities depend on OAPI_CORE mapping. NULL product-code behavior is also subject to the enclosing product gate described earlier.
+
+Reset L_DIFF to NULL. Reassign the already adjusted cursor TOTAL_DEBT as GREATEST(TOTAL_DEBT - SUM_OF_PAYMENTS,0), where SUM_OF_PAYMENTS is the sum of NVL-normalized IBS MAIN/INT/PEN and GNI MAIN/INT/PEN totals. This is a second reduction of the previously modified total from section 6, not a recalculation from the original upload total. The GNI values here retain their signs (no ABS), and neither legacy nor GNI legal payments are included in this second total reduction.
+
+Separately correct the four declared components using signed historical values. Define P(X) = NVL(IBS_X,0) + NVL(GNI_X,0).
+
+1. LEGAL_EXPEND = GREATEST(NVL(LEGAL_EXPEND,0) - P(LEGAL),0).
+2. If PEN_AMOUNT < P(PEN), add PEN_AMOUNT - P(PEN) to INT_AMOUNT; then PEN_AMOUNT = GREATEST(PEN_AMOUNT - P(PEN),0).
+3. If the resulting INT_AMOUNT < P(INT), add INT_AMOUNT - P(INT) to MAIN_AMOUNT; then INT_AMOUNT = GREATEST(INT_AMOUNT - P(INT),0).
+4. MAIN_AMOUNT = GREATEST(MAIN_AMOUNT - P(MAIN),0).
+
+Penalty overpayment is thus carried into interest and interest overpayment into principal; legal overpayment does not carry into another component. Unlike legal expense, the original principal, interest and penalty fields are not NVL-normalized in these expressions. The legal component here is not divided by the currency rate. The cursor assignments are in-memory, not decision-table DML. No assertion reconciles the four modified components to the modified total.
+
+Illustration: assume the input penalty is 20, interest 100, principal 500 and signed combined historical payments are penalty 30, interest 25, principal 40. Penalty becomes 0, interest becomes 65, principal becomes 460. This component example assumes non-NULL fields and does not imply that their sum equals the twice-adjusted total.
+
+Source: Body 1700–1741.
+
+##### 13. Commercial ED: component balances and decision tree
+
+Set L_TOTAL_BALANCE = the earlier calculated L_LOAN_AMOUNT. Independently compute the absolute value of each complete NVL-normalized signed sum:
+
+| Component balance | Included fields |
+|---|---|
+| MAIN | NPL_MAIN_AMOUNT, NPL_OVD_MAIN_AMOUNT, OVD_MAIN_AMOUNT, MAIN_AMOUNT |
+| LEGAL | LP_MAIN_AMOUNT, NPL_LP_MAIN_AMOUNT (no FX conversion here) |
+| INT | NPL_INT_AMOUNT, NPL_OVD_INT_AMOUNT, NPL_OVD_CALC_INT_AMOUNT, OVD_INT_AMOUNT, INT_AMOUNT, INT_TRS_AMOUNT, OVD_CALC_INT_AMOUNT |
+| PEN | NPL_PEN_INT_AMOUNT, NPL_PEN_MAIN_AMOUNT, PEN_INT_AMOUNT, PEN_MAIN_AMOUNT |
+
+The component scopes and legal currency treatment differ from L_LOAN_AMOUNT in section 7. Frozen balances, regular principal transit and other buckets included in L_LOAN_AMOUNT do not all appear in these component formulas.
+
+Only when modified TOTAL_DEBT < L_TOTAL_BALANCE, assign D = L_TOTAL_DIFF = L_TOTAL_BALANCE - TOTAL_DEBT and enter correction logic. The following mutually exclusive branches are active:
+
+| Path | Exact selection | Main action |
+|---|---|---|
+| A | Declared MAIN equals L_MAIN_AMOUNT_BALANCE; NVL(LEGAL_EXPEND,0) equals L_LEGAL_EXPEND_BALANCE; and INT or PEN declared amount is below its balance | Correct component differences, interest then penalty |
+| B1 | Not A; D > L_INT_BALANCE + L_PEN_BALANCE | Stage full selected interest balances, then full selected penalty balances |
+| B2 | Not A or B1; GREATEST(L_INT_BALANCE - INT_AMOUNT,0) + GREATEST(L_PEN_BALANCE - PEN_AMOUNT,0) < D | Apply D directly in penalty-first, then interest order |
+| B3 | Remaining ELSE within nonstandard branch | Reserve from full interest balance first, then full penalty balance if D remains positive |
+
+The last three paths constitute the source's nonstandard commercial scenario, not a product-independent allocation engine. NULL comparisons can prevent entry into a predicate; equality to the B1 or B2 threshold falls through rather than selecting that path. If modified total is not strictly less than total balance, the commercial correction block is skipped; the common ED category insertion still follows.
+
+Source: Body 1745–1798, 2314–2322, 2545–2559, 2943–2947, 3697–3706, 4227–4234.
+
+##### 14. Commercial ED path A: matching principal and legal components
+
+When declared principal and legal expense match the corresponding component balances, correct interest and penalties separately, in that order. Interest requires declared INT_AMOUNT < L_INT_BALANCE and the nested nonzero/NVL comparison. Set L_DIFF = LEAST(L_INT_BALANCE - INT_AMOUNT,D), then immediately deduct this reserved amount from D. Penalty uses the corresponding PEN expression after the interest block.
+
+Within each reserved budget, the single-entry correction groups are:
+
+| Interest order | Penalty order |
+|---|---|
+| NPL_OVD_CALC_INT | NPL_PEN_INT |
+| NPL_OVD_INT | NPL_PEN_MAIN |
+| NPL_INT | PEN_MAIN |
+| OVD_CALC_INT | — |
+| OVD_INT | — |
+| INT_TRS | — |
+| INT | — |
+
+Require nonzero account balance and L_DIFF != 0 for these individual groups. If L_DIFF > ABS(balance), stage the absolute full balance and subtract it from L_DIFF. If L_DIFF < ABS(balance), stage ABS(L_DIFF) and set L_DIFF to zero. The second predicate uses strict less-than, not less-than-or-equal. Exact equality therefore neither stages the entry nor reduces L_DIFF. Since D was reduced before allocating the individual accounts, it is possible for the reserved budget and the actual staged adjustment to differ. There is no explicit return of unused L_DIFF to D.
+
+An illustration with current interest 100, declared interest 60 and D = 50 reserves 40, leaving D = 10. If the first eligible interest bucket is exactly 40, that bucket's strict comparisons both fail. Subsequent buckets determine what is actually staged; a reservation of 40 alone is not proof of a 40 adjustment.
+
+Source: Body 1779–2544.
+
+##### 15. Commercial ED paths B1, B2 and B3: nonstandard correction
+
+**B1 — full selected balances (2557–2942).** If D exceeds the combined interest and penalty component balances, check each component's nonzero aggregate. Stage every nonzero selected bucket at full absolute amount and subtract its absolute balance from D. Order: NPL_OVD_CALC_INT, NPL_OVD_INT, OVD_CALC_INT, NPL_INT, OVD_INT, INT_TRS, INT, then NPL_PEN_INT, NPL_PEN_MAIN, PEN_MAIN. The source does not cap individual amounts by D here. PEN_INT contributes to L_PEN_BALANCE but has no separate current-balance correction entry in this sequence.
+
+**B2 — direct penalty-first adjustment (2943–3696).** If the sum of positive declared-component differences is strictly below D (and B1 was not selected), allocate against D directly. Order: NPL_PEN_INT, NPL_PEN_MAIN, PEN_MAIN, NPL_OVD_CALC_INT, NPL_OVD_INT, NPL_INT, OVD_CALC_INT, OVD_INT, INT_TRS, INT. Most groups require nonzero balance and D != 0, but the initial NPL_PEN_INT and NPL_OVD_CALC_INT outer conditions only test nonzero balance. The strict full/partial comparisons are D > ABS(balance) and D < ABS(balance); exact equality does not stage an entry. A partial branch lacking a nonzero guard may stage zero after the preceding groups have exhausted D.
+
+**B3 — component reservation (3697–4461).** When neither earlier nonstandard condition is selected, interest requires nonzero interest balance and NVL(declared interest,0) below it. Reserve L_DIFF = LEAST(L_INT_BALANCE,D), not LEAST(L_INT_BALANCE - INT_AMOUNT,D), and subtract the reservation from D before staging. Allocate the seven interest buckets in the same order as A. Then, if penalty balance is nonzero, NVL(declared penalty,0) is below its balance and D > 0, reserve LEAST(L_PEN_BALANCE,D), subtract it and allocate the three penalty buckets in A order. The first NPL_OVD_CALC_INT outer condition lacks an explicit L_DIFF != 0 test; the other selected buckets generally include it. Again, the individual full/partial comparisons are strict and the reserved amount is not independently reconciled to the staged entries.
+
+##### 16. Commercial ED: current interest and penalty journal mapping
+
+The reviewed A/B paths stage one pair per selected account adjustment. Credit the loan customer subaccount in the loan branch. Debit the currency counter or income account in that branch, with subaccount 9000 + currency ID. Both transaction amounts are the selected absolute adjustment and both local amounts equal that amount multiplied by L_CCY_RATE. Segment fields are NULL and the description carries court-decision context.
+
+| Credit group | Debit account selection |
+|---|---|
+| NPL_OVD_CALC_INT, NPL_OVD_INT, NPL_INT, NPL_PEN_INT, NPL_PEN_MAIN | Resolved currency counter |
+| OVD_CALC_INT, OVD_INT | GL matrix OVD_MAIN / INT_INCOME |
+| INT_TRS | GL matrix MAIN / INT_INCOME in A; OVD_MAIN / INT_INCOME in B1, B2 and B3 |
+| INT | GL matrix MAIN / INT_INCOME |
+| PEN_MAIN | GL matrix OVD_MAIN / PEN_MAIN_INCOME |
+
+Important source exception: the partial INT_TRS correction in path A assigns L_LOAN_ACC.INT_TRS_AMOUNT to CR_ACCOUNT_SUB, whereas its full branch uses INT_TRS_ACC (Body 2164–2235, particularly the partial entry at 2203 onward). This is a literal field choice, not a verified valid account number. The other reviewed paths use INT_TRS_ACC.
+
+##### 17. Commercial ED: recover historical interest and penalty payments
+
+The remaining-difference recovery (4464–5928) is inside the nonstandard B path, after its current-balance correction. Path A does not enter this recovery block. Enter only when D > 0. Iterate LOAN_ACCOUNTS rows by document, then query LOAN_OPERATION_HISTORY from the contract's SOZLESME_TAR onward, with no explicit end-date limit. The aggregate CASE includes AUTO_PAYMENT, PAYMENT, CLOSE and WOFF_PAYMENT (not LP_PAYMENT); all other operation types contribute zero.
+
+| Historical variable | Sum of per-row absolute NVL-normalized fields |
+|---|---|
+| INT_PAID | INT_AMOUNT, INT_TRS_AMOUNT, NPL_INT_AMOUNT |
+| OVD_INT_PAID | OVD_INT_AMOUNT, NPL_OVD_INT_AMOUNT |
+| OVD_CALC_INT_PAYED | OVD_CALC_INT_AMOUNT, NPL_OVD_CALC_INT_AMOUNT |
+| PEN_MAIN_PEYED | PEN_MAIN_AMOUNT, NPL_PEN_MAIN_AMOUNT |
+| PEN_INT_PAYED | PEN_INT_AMOUNT, NPL_PEN_INT_AMOUNT |
+
+These are absolute values before aggregation, unlike the initial ED post-decision aggregate. Empty history returns NULL sums. The sum of the five locals is compared directly with D, without NVL around each variable in the predicate. If that sum is less than D, the procedure considers legacy history.
+
+For a contract starting before local L_MIG_DATE (8 November 2025), iterate CS_ACCOUNT rows for the document with ACC_TYPE in INT, OVD_INT, PEN_MAIN, PEN_INT, OVD_CALC_INT, NPL_OVD_CALC_INT. The CASE projections expose ORJ_ACCOUNT for the five ordinary categories; NPL_OVD_CALC_INT is admitted by the WHERE clause but does not populate the OVD_CALC_INT projection. For each non-NULL projected account call IBS.GET_CRD_PERC_ACCOUNTING_SUM with NULL debit account, original credit account, contract start and migration date. The delegate owns end-date semantics. The returned local for each category is assigned, not accumulated across multiple matching original accounts; there is no explicit row order or per-contract zero reset of all these locals before the loop.
+
+Within the historical-sum-less-than-D branch, after the optional pre-migration lookup, add NVL of the five IBS locals to NVL of their corresponding GNI history variables. This addition is not conditional on a successful new lookup for each account. If the aggregate predicate is NULL, that entire addition branch is skipped.
+
+Source: Body 4464–4673.
+
+##### 18. Commercial ED: historical payment refund mapping
+
+Process nonzero historical paid amounts in this order: PEN_INT, PEN_MAIN, OVD_CALC_INT, OVD_INT, INT. Each requires D != 0. If the historical amount H < D, stage H, reduce D by H and set L_EXPENCE = H; otherwise stage D, set L_EXPENCE = D and set D to zero. This IF/ELSE includes equality in its full-remaining branch, unlike the strict current-balance comparisons. No ABS or positive-value guard is applied to H or the selected amount here.
+
+For each selected amount stage:
+- Debit the ordinary loan customer account subaccount corresponding to the paid group; credit the separately resolved facility payment account.
+- If NVL(L_EXPENCE,0) != 0, debit the corresponding income matrix account and credit that same ordinary loan subaccount.
+
+| Refund group | Income matrix (base / type) |
+|---|---|
+| PEN_INT | OVD_MAIN / PEN_INT_INCOME |
+| PEN_MAIN | OVD_MAIN / PEN_MAIN_INCOME |
+| OVD_CALC_INT, OVD_INT | OVD_MAIN / INT_INCOME |
+| INT | MAIN / INT_INCOME |
+
+The debit/credit transaction amounts in both records equal the selected signed amount; local amount fields are NULL rather than explicitly rate-converted. Income subaccounts use 9000 + currency ID. The historical NPL components are included in the sums, but these refund records use the ordinary account fields.
+
+Example: if D = 40 and qualifying historical PEN_INT payments are 25, stage two pairs of 25 and leave D = 15; if qualifying PEN_MAIN payments are 15, stage two pairs of 15 and set D to zero. These are illustrative staged accounting records, not proof of posting or repayment allocation.
+
+Source: Body 4674–5153.
+
+##### 19. Commercial ED: residual principal and legal corrections
+
+After the refund loop, the same nonstandard remaining-difference block considers the six groups below in order:
+
+| Order | Target | Staged pattern |
+|---:|---|---|
+| 1 | NPL_OVD_MAIN | Currency counter to loan NPL_OVD_MAIN_ACC |
+| 2 | NPL_MAIN | Currency counter to loan NPL_MAIN_ACC |
+| 3 | OVD_MAIN | Three-entry principal bridge, matrix OVD_MAIN / INT_INCOME |
+| 4 | MAIN | Three-entry principal bridge, matrix MAIN / INT_INCOME |
+| 5 | NPL_LP_MAIN | Currency counter to loan NPL_LP_MAIN_ACC |
+| 6 | LP_MAIN | Three-entry bridge with LP_MAIN_ACC as destination and MAIN / INT_INCOME |
+
+The three-entry bridge is the same pattern described in section 11: INT_ACC to facility payment account, payment account to target, income to INT_ACC. Each group requires a nonzero balance; full/partial comparison is strictly greater/less than the absolute balance. Most partial branches explicitly require D != 0; NPL_OVD_MAIN does not. D is reduced once per group by the absolute full balance or set to zero after the partial branch. Exact equality again skips both amount branches. There is no repeated D > 0 gate between these six groups beyond their own predicates.
+
+For NPL_LP_MAIN the full branch uses the signed stored amount (not ABS) for debit/credit and its rate-multiplied local amounts, but subtracts ABS(balance) from D. Its partial branch uses ABS(D). For LP_MAIN the full and partial branches use the ordinary bridge amounts and loan FX rate; they do not replicate the standard ED special legal-account treatment in section 9. No universal currency conversion across all legal-balance calculations should be inferred.
+
+No final explicit assertion that D is zero occurs at the end of this reviewed commercial branch. The later common posting and validation stages remain outside the current review.
+
+Source: Body 5156–5932.
+
+##### 20. ED common category registration
+
+After either the standard or commercial ED product branch, count open LOAN_CATEGORY records for the document with CATEGORY_CODE = 743, CATEGORY_SUB_CODE = 2 and CATEGORY_END_DATE IS NULL. If the count is zero, insert category 743/2 with the allocated processing FID, DECISION_DATE as CATEGORY_BEGIN_DATE, NULL FK_ID and end date, current user from GLBL_FWK.GET_USER_NAME, and the decision number. If an open matching row exists, no category mutation is performed by this block. The older end-dating UPDATE is commented out.
+
+This registration is not gated on a positive journal collection count or proof of successful correction; it follows the ED branch within the earlier open-loan and product gates. It has no explicit COMMIT in the reviewed segment. The DD branch begins at line 5975 and is the next review target.
+
+Source: Body 5933–5974.
+
+**Reviewed source (partial):** current Body lines 19–5974 and 9536–9617; Specification lines 5–6. Further review starts at Body line 5975.
 
 **Signature**
 
@@ -435,7 +594,7 @@ procedure apply_court_decision(p_contract_no in varchar2, p_txfid in number);
 | `p_contract_no` | IN | Optional contract selector; NULL permits all qualifying non-NULL contracts within the input batch |
 | `p_txfid` | IN | Input decision-batch FID; distinct from newly allocated processing FID; NULL does not match pending rows |
 
-**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
+**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, LOAN_CATEGORY, CS_ACCOUNT, IBS.GET_CRD_PERC_ACCOUNTING_SUM, GLBL_FWK, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
 
 **Errors (partial review):** component-total mismatch, counter lookup failure, GNI history query failure and insufficient/equal current exposure update the upload status log; the adjacent explicit exception raises for the first three checks are commented out. Scalar lookups and other failures can propagate. Remaining procedure-level error and transaction handling will be documented after reviewing finalization.
 
