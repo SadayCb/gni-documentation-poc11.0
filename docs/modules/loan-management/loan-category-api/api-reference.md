@@ -263,7 +263,164 @@ procedure set_charge_off_status(p_param_code in varchar2 default null, p_doc_no 
 
 **Description**
 
-Processes `LOAN_COURT_DECISION_LIST` entries whose `PROCESS_STATUS = 'N'` and `TX_FID = p_txfid`, optionally restricted by contract. Each entry resolves `KRD_TEKLIF_DETAY`, `LOAN_ACCOUNTS`, payment-account data and currency conversion. The procedure compares principal, interest, penalty and legal-expense components with the declared total and records inconsistencies in `SS_KRD22060_0_LOG`. For the applicable decision branch it deducts payments made since the decision date using both legacy IBS totals and GNI `LOAN_OPERATION_HISTORY`, with the result floored at zero. It evaluates product-specific exceptions and current balance components, constructs debit/credit reclassification entries for eligible amounts, and uses shared loan/accounting services to apply the decision and record its outcome. The detailed posting path depends on decision type, product, loan status and the component being adjusted; it is not a single universal write-off rule.
+Processes pending court-decision rows and prepares loan debt corrections, accounting entries and category-related operations. The implementation has decision-type and product-specific paths; it is not a universal write-off formula.
+
+**Review status:** Partial deep review — phases 5.1–5.3 completed against the current supplied Body (lines 19–1696, plus the shared IBS accessor). The special ED product branch, DD branch, category exceptions and common posting/finalization paths remain to be expanded. The sections below describe entry preparation and the standard ED branch only; a prepared entry is not evidence of a posted journal.
+
+##### 1. Batch identity and pending decision selection
+
+Resolve the COURT_DECISION transaction caller during local declaration initialization. Allocate L_PTX_FID through TRN_BROKER.GET_ID once per invocation, before the decision cursor. This newly allocated processing FID is distinct from the input P_TXFID, which selects the uploaded decision batch.
+
+Call GNI_UTILITY.DELETE_BATCH_ERROR with package-level L_DATE, operation COURT_DECISION, P_BRANCH_NO = P_TXFID and NULL object ID. The argument named branch number receives the input batch FID, not a loan branch number. Package L_DATE is initialized at package instantiation; the routine does not refresh it here.
+
+Select GAIA.LOAN_COURT_DECISION_LIST rows satisfying:
+- PROCESS_STATUS = N.
+- CONTRACT_NO = NVL(P_CONTRACT_NO,CONTRACT_NO).
+- TX_FID = P_TXFID.
+
+NULL contract input permits all qualifying non-NULL contract numbers in the batch. NULL batch FID is not a wildcard. There is no ORDER BY, DISTINCT or explicit row lock in the cursor. No selected decision is required for the initial FID allocation and batch-error cleanup to occur.
+
+For each selected record clear LOAN_API additional data, delete the local journal collection elements, copy DECISION_NO to L_DECISION and set L_ST_CNT = 0. These explicit per-row resets do not establish that every procedure-local scalar is reset between decisions.
+
+##### 2. Preliminary validation and loan lookup
+
+Compare NVL(MAIN_AMOUNT,0) + NVL(INT_AMOUNT,0) + NVL(PEN_AMOUNT,0) + NVL(LEGAL_EXPEND,0) against TOTAL_DEBT. On inequality, update SS_KRD22060_0_LOG.OP_STATUS for the decision's TX_FID and CONTRACT_NO with a component-total mismatch message. The adjacent RAISE_APPLICATION_ERROR is commented out. No RETURN or CONTINUE follows the update; execution proceeds into the lookups. A NULL TOTAL_DEBT does not satisfy an ordinary SQL/PLSQL inequality comparison.
+
+Resolve exactly one record at each lookup:
+| Object | Lookup predicate / fields |
+|---|---|
+| KRD_TEKLIF_DETAY | MUKAVELE_NO = decision CONTRACT_NO; full contract record |
+| LOAN_ACCOUNTS | LOAN_DOC_NO = contract SENED_NO; full balance/account record |
+| KRD_TESIS | SENED_NO = contract SENED_NO; payment branch, customer and subaccount |
+
+These SELECT INTO statements have no local no-row or duplicate-row fallback. The payment-account coordinates may differ from the loan's customer and branch; the standard principal-correction entries below use those separately retrieved coordinates.
+
+##### 3. Currency and counter-account resolution
+
+Obtain L_CCY_RATE through GLBL_CCY.GET_CUR_RATE using contract DOVIZ_KOD_LP. Resolve the currency token through this exact CASE mapping:
+
+| Currency ID | Token |
+|---:|---|
+| 1 | AZN |
+| 2 | USD |
+| 4 | RUB |
+| 21 | EUR |
+| Other / NULL | N/A |
+
+Select SP_ACCOUNT_PR.ACCOUNT_NO by ACCKEY LIKE 'COUNTER_FOR_%' concatenated with the token and '%_ACC'. The underscores are unescaped LIKE wildcards, not necessarily literal underscores. The SELECT requires one row. Its WHEN OTHERS updates the upload log to ERR by batch and contract; the adjacent exception raise is commented out. It does not explicitly reset the counter-account variable or stop processing. A valid counter value is therefore not established solely by passing this block.
+
+The reviewed path has no independent nonzero/positive FX-rate validation. Later division by L_CCY_RATE can fail or yield NULL depending on its value.
+
+##### 4. Open-loan gate and ED entry
+
+Only inside KDATE IS NULL does the reviewed path call LOAN_API.TABLE_LOG_OPERATION for table LOAN_CATEGORY, mode LOGGING, using the newly allocated L_PTX_FID and current document.
+
+The following accounting branch requires URUN_KOD NOT IN (50039,50040), and its first decision path is PR_TYPE = ED. A NULL product or decision type does not satisfy these exact predicates. The alternative product, closed-loan and DD paths are outside this review segment and will be described separately; do not interpret the initial gate as a return from the entire procedure.
+
+##### 5. ED: post-decision payment history
+
+Call [get_pymt_info_from_ibs](#get-pymt-info-from-ibs) with the decision contract and DECISION_DATE. Receive the four classified signed legacy amounts for the interval beginning at the decision date and ending before the migration cutoff. The legacy accessor owns the account-category mapping and remote-history join semantics.
+
+Query LOAN_OPERATION_HISTORY for the current document and OPER_TYPE in WOFF_PAYMENT, AUTO_PAYMENT, PAYMENT, LP_PAYMENT, with TRN_DATE >= DECISION_DATE. This GNI query has no explicit migration lower bound, current-date upper bound, EOD/SOD or transaction-state filter. It returns four sums, using NVL on each source field:
+
+| Component | History amount columns |
+|---|---|
+| MAIN | MAIN_AMOUNT, OVD_MAIN_AMOUNT, NPL_MAIN_AMOUNT, NPL_OVD_MAIN_AMOUNT |
+| INT | INT_AMOUNT, INT_TRS_AMOUNT, OVD_INT_AMOUNT, NPL_INT_AMOUNT, NPL_OVD_INT_AMOUNT, OVD_CALC_INT_AMOUNT, NPL_OVD_CALC_INT_AMOUNT |
+| PEN | PEN_MAIN_AMOUNT, PEN_INT_AMOUNT, NPL_PEN_MAIN_AMOUNT, NPL_PEN_INT_AMOUNT |
+| LEGAL | LP_MAIN_AMOUNT, NPL_LP_MAIN_AMOUNT |
+
+The aggregate has no GROUP BY: no matching rows normally produce NULL totals rather than NO_DATA_FOUND. The inner NO_DATA_FOUND handler does nothing. Other exceptions update the upload log with a historical-data check message; the adjacent raise is commented out. The code does not explicitly assign zero to the four locals in that exception handler, and successful fresh totals are not established on a failed lookup.
+
+##### 6. ED: reduce the declared total
+
+Assign the cursor record's TOTAL_DEBT to the following expression (let I and G denote the four IBS and GNI totals, and r the loan currency rate):
+
+`MAX(TOTAL_DEBT - (NVL(I_MAIN,0) + NVL(I_INT,0) + NVL(I_PEN,0) + NVL(I_LEGAL,0) + ABS(NVL(G_MAIN,0)) + ABS(NVL(G_INT,0)) + ABS(NVL(G_PEN,0)) + ABS(NVL(G_LEGAL,0)/r)), 0)`
+
+The actual function is Oracle GREATEST, not an aggregate MAX. IBS components retain their signs, while the GNI components are individually absolutized after aggregation. Only the GNI legal component is divided by the loan currency rate here. There is no independent currency conversion of the IBS components or normalization of TOTAL_DEBT itself. NULL operands may produce NULL and a zero rate may raise a division error.
+
+This assignment changes the loop record in memory; it is not a direct UPDATE of the decision table. It does not reduce each of the four declared components at this point.
+
+Example: assume an original debt 1,000, total signed legacy payments 100, GNI principal -50, GNI interest -20, GNI penalty zero, GNI legal -34 and rate 1.7. The initial ED adjusted total is 810. The example is hypothetical and does not include any additional special-product correction.
+
+##### 7. ED: build current exposure and distinguish product paths
+
+Set L_PACKNUMBER to 321. Build L_LOAN_AMOUNT as ABS of the signed sum of the following NVL-normalized account balances from the previously fetched LOAN_ACCOUNTS record:
+
+| Group | Included columns |
+|---|---|
+| Normal principal | MAIN_AMOUNT, MAIN_TRS_AMOUNT, OVD_MAIN_AMOUNT |
+| Normal interest | INT_AMOUNT, INT_TRS_AMOUNT, OVD_INT_AMOUNT, OVD_CALC_INT_AMOUNT, OVD_INT_TOP_AMOUNT, FROZEN_INT_AMOUNT |
+| Normal penalties | PEN_MAIN_AMOUNT, PEN_INT_AMOUNT, FROZEN_PEN_INT_AMOUNT |
+| NPL principal | NPL_MAIN_AMOUNT, NPL_OVD_MAIN_AMOUNT |
+| NPL interest | NPL_INT_AMOUNT, NPL_OVD_INT_AMOUNT, NPL_OVD_CALC_INT_AMOUNT, NPL_FROZEN_INT_AMOUNT |
+| NPL penalties | NPL_PEN_MAIN_AMOUNT, NPL_PEN_INT_AMOUNT, NPL_FROZEN_PEN_INT_AMOUNT |
+| Legal expense | LP_MAIN_AMOUNT and NPL_LP_MAIN_AMOUNT, each converted separately using ROUND(amount/r,2) when nonzero |
+
+The absolute value surrounds the complete signed sum, not each individual bucket. The legal amounts are converted before summing. Partner legal-part principal is handled later in entry preparation but is not explicitly included in this exposure expression.
+
+Resolve GNI product codes for IBS codes 1, 30 and 45 through OAPI_CORE.GETGNIPRODUCTCODE with product type KRD. The standard branch is taken when URUN_KOD is not in the three resolved codes (each NULL normalized to 0). The alternative branch starting at Body line 1700 handles the mapped products and is not yet deeply documented. The actual deployed mapped product IDs require configuration verification.
+
+##### 8. Standard ED: establish correction difference
+
+If L_LOAN_AMOUNT > adjusted TOTAL_DEBT, initialize L_DIFF = L_LOAN_AMOUNT - TOTAL_DEBT and process the following ordered accounting groups. Otherwise update SS_KRD22060_0_LOG.OP_STATUS by input batch and decision contract with the message that the supplied amount exceeds the balance. Equality also enters this ELSE branch; a NULL comparison does not enter the correction branch. This is a log update, not an explicit exception or return.
+
+The following table is the active execution order, not a configured repayment priority. All entries are accumulated in L_ACC_TAB for later processing.
+
+| Order | Balance / correction group | Debit source | Credit destination | Body lines |
+|---:|---|---|---|---|
+| 1 | NPL_LP_PART_MAIN | Customer partner payment coordinate | NPL_LP_PART_MAIN_ACC | 371–435 |
+| 2 | LP_MAIN, when declared legal expense is zero | Dedicated legal-expense counter | LP_MAIN_ACC | 438–468 |
+| 3 | NPL_LP_MAIN, when declared legal expense is zero | Currency counter (local subaccount) | NPL_LP_MAIN_ACC | 470–500 |
+| 4 | NPL_PEN_INT | Currency counter | NPL_PEN_INT_ACC | 502–568 |
+| 5 | NPL_PEN_MAIN | Currency counter | NPL_PEN_MAIN_ACC | 570–636 |
+| 6 | PEN_MAIN | Matrix OVD_MAIN / PEN_MAIN_INCOME | PEN_MAIN_ACC | 638–709 |
+| 7 | NPL_OVD_CALC_INT | Currency counter | NPL_OVD_CALC_INT_ACC | 711–777 |
+| 8 | NPL_OVD_INT | Currency counter | NPL_OVD_INT_ACC | 779–846 |
+| 9 | NPL_INT | Currency counter | NPL_INT_ACC | 848–914 |
+| 10 | NPL_OVD_MAIN | Currency counter | NPL_OVD_MAIN_ACC | 916–982 |
+| 11 | NPL_MAIN | Currency counter | NPL_MAIN_ACC | 984–1049 |
+| 12 | OVD_CALC_INT | Matrix OVD_MAIN / INT_INCOME | OVD_CALC_INT_ACC | 1051–1121 |
+| 13 | OVD_INT | Matrix OVD_MAIN / INT_INCOME | OVD_INT_ACC | 1123–1191 |
+| 14 | INT_TRS | Matrix OVD_MAIN / INT_INCOME | INT_TRS_ACC | 1193–1261 |
+| 15 | INT | Matrix MAIN / INT_INCOME | INT_ACC | 1263–1331 |
+| 16 | OVD_MAIN | Three-entry payment-account bridge | OVD_MAIN_ACC (bridge second entry) | 1333–1510 |
+| 17 | MAIN | Three-entry payment-account bridge | MAIN_ACC (bridge second entry) | 1512–1689 |
+
+For ordinary groups 4–15 and principal groups 16–17, each nonzero balance B is processed using two branches: when L_DIFF > ABS(B), use ABS(B) and subtract it from L_DIFF; otherwise when L_DIFF <= ABS(B) and L_DIFF != 0, use ABS(L_DIFF) and set L_DIFF to zero. Equality uses the second branch. There is no uniform positive-difference guard: a negative difference from an earlier exceptional adjustment can enter that second branch. Do not simplify the entire algorithm to LEAST of two nonnegative values.
+
+##### 9. Standard ED: partner and legal-expense exceptions
+
+The partner-part balance branch checks NPL_LP_PART_MAIN_AMOUNT != 0. Its full-amount predicate compares L_DIFF to ABS(NON_CUST_PYMT_AMOUNT), not to ABS(NPL_LP_PART_MAIN_AMOUNT). It uses NPL_LP_PART_PYMT_ACC for the debit subaccount and the signed partner-part principal amount for both sides, with local amounts multiplied by the loan rate. It reduces the difference by the absolute partner-part principal amount.
+
+The partial branch checks the absolute partner-part principal amount instead, uses ABS(L_DIFF), but assigns NPL_LP_PART_PYMT_AMOUNT (an amount-named field) to DR_ACCOUNT_SUB rather than the payment-account field used by the full branch. It then sets L_DIFF to zero. These field choices are observed source behavior and require target-data validation.
+
+The LP_MAIN and NPL_LP_MAIN blocks each require a nonzero balance and NVL(decision LEGAL_EXPEND,0) = 0. They stage the entire absolute balance regardless of the remaining difference. Both transaction and local amount fields are the same absolute legal amount; the difference is reduced by ABS(legal amount / loan rate) without a final zero clamp or rounding. Normal legal principal debits a dedicated fixed legal counter (internal account coordinates are omitted from this public documentation); NPL legal principal debits the resolved counter in the loan branch. Both use the local-currency subaccount convention in the reviewed code.
+
+##### 10. Standard ED: ordinary interest, penalty and NPL entries
+
+For the single-entry groups, credit the loan customer account/subaccount in the loan branch. Debit either the resolved currency counter or the GL account returned by LOAN_API.GET_GL_ACC_FROM_MATRIX with the base and income type listed above. The counter/income subaccount uses 9000 + loan currency ID. For these groups, both transaction amounts equal the selected absolute amount and both local amounts are the selected amount multiplied by L_CCY_RATE (no explicit ROUND in the assignments).
+
+Debit/credit segmentation fields are explicitly NULL; the description identifies court-decision debt correction and appends contract number and decision comments. Each constructed pair is appended to the journal collection. No separate posting is performed inside the reviewed branch.
+
+##### 11. Standard ED: normal principal payment bridge
+
+For OVD_MAIN and MAIN, each selected correction amount A produces three accounting records rather than a single direct principal write-off:
+
+| Entry | Debit | Credit |
+|---:|---|---|
+| 1 | Loan customer's INT_ACC | Facility payment account (separate branch/customer/subaccount) |
+| 2 | Facility payment account | Loan customer's OVD_MAIN_ACC or MAIN_ACC |
+| 3 | Matrix INT_INCOME (base OVD_MAIN or MAIN respectively) | Loan customer's INT_ACC |
+
+Each pair uses transaction amount A on both sides and local amount A × L_CCY_RATE. The income debit subaccount is 9000 + currency ID. The difference is reduced once per principal group, not once per each of the three records. These entries bridge payment and interest coordinates in the collection; actual posting and loan plan effects belong to later common processing.
+
+Example: assuming a remaining difference 70, OVD_MAIN balance magnitude 50 and MAIN balance magnitude 100, the overdue principal group stages three pairs of 50 and leaves difference 20. The regular principal group stages three pairs of 20 and sets the difference to zero. The sum of the gross journal-pair amounts is not the principal correction amount.
+
+The reviewed range contains no final assertion that the difference is zero or that the sum of staged corrections reconciles to the adjusted debt. Several exposure buckets have no corresponding separate standard correction group in this range (for example FROZEN_INT_AMOUNT and MAIN_TRS_AMOUNT). Later stages will be checked before drawing conclusions about complete procedure behavior.
+
+**Reviewed source (partial):** current Body lines 19–1696, 9536–9617; Specification lines 5–6. Further review starts at Body line 1700.
 
 **Signature**
 
@@ -275,12 +432,12 @@ procedure apply_court_decision(p_contract_no in varchar2, p_txfid in number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_contract_no` | IN | Court-decision contract number; optional filter of pending records. |
-| `p_txfid` | IN | Transaction batch identifier matching pending court-decision rows. |
+| `p_contract_no` | IN | Optional contract selector; NULL permits all qualifying non-NULL contracts within the input batch |
+| `p_txfid` | IN | Input decision-batch FID; distinct from newly allocated processing FID; NULL does not match pending rows |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors (partial review):** component-total mismatch, counter lookup failure, GNI history query failure and insufficient/equal current exposure update the upload status log; the adjacent explicit exception raises for the first three checks are commented out. Scalar lookups and other failures can propagate. Remaining procedure-level error and transaction handling will be documented after reviewing finalization.
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-court-decisions-and-accounting)
 
