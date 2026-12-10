@@ -265,7 +265,7 @@ procedure set_charge_off_status(p_param_code in varchar2 default null, p_doc_no 
 
 Processes pending court-decision rows and prepares loan debt corrections, accounting entries and category-related operations. The implementation has decision-type and product-specific paths; it is not a universal write-off formula.
 
-**Review status:** Partial deep review — phases 5.1–5.4 completed against the current supplied Body (lines 19–5974, plus the shared IBS accessor). Standard and commercial ED branches and their shared category registration are documented below. DD, remaining category/product exceptions and common posting/finalization remain to be expanded. Prepared entries are not evidence of a posted journal.
+**Review status:** Partial deep review — phases 5.1–5.6 completed; standard/commercial ED, DD history and correction, and associated category registration are documented. Current DD review covers Body 5975–8176. Remaining product exclusions and common posting/finalization require review. Prepared entries are not proof of posting.
 
 ##### 1. Batch identity and pending decision selection
 
@@ -575,11 +575,220 @@ Source: Body 5156–5932.
 
 After either the standard or commercial ED product branch, count open LOAN_CATEGORY records for the document with CATEGORY_CODE = 743, CATEGORY_SUB_CODE = 2 and CATEGORY_END_DATE IS NULL. If the count is zero, insert category 743/2 with the allocated processing FID, DECISION_DATE as CATEGORY_BEGIN_DATE, NULL FK_ID and end date, current user from GLBL_FWK.GET_USER_NAME, and the decision number. If an open matching row exists, no category mutation is performed by this block. The older end-dating UPDATE is commented out.
 
-This registration is not gated on a positive journal collection count or proof of successful correction; it follows the ED branch within the earlier open-loan and product gates. It has no explicit COMMIT in the reviewed segment. The DD branch begins at line 5975 and is the next review target.
+This registration is not gated on a positive journal collection count or proof of successful correction; it follows the ED branch within the earlier open-loan and product gates. It has no explicit COMMIT in the reviewed segment. The DD branch begins at line 5975 and is detailed in sections 21–31.
 
 Source: Body 5933–5974.
 
-**Reviewed source (partial):** current Body lines 19–5974 and 9536–9617; Specification lines 5–6. Further review starts at Body line 5975.
+##### 21. DD: identify a previously processed execution decision
+
+When PR_TYPE = DD in the open-loan, non-excluded-product branch, set L_PACKNUMBER = 322. Look up PROCESS_TXFID from LOAN_COURT_DECISION_LIST for the same contract, PR_TYPE = ED, PROCESS_STATUS = Y and non-NULL EXECUTE_DATE strictly greater than the current DEATH_DATE. This compares the ED execution date, not the ED decision date. It is a scalar SELECT INTO, not a latest-decision query; multiple matching ED rows do not resolve to the most recent one.
+
+NO_DATA_FOUND is swallowed without an explicit assignment to L_CTRL_FID. Other exceptions set the upload log OP_STATUS to ERR for the current input batch/contract; the adjacent raise is commented out. No reset of L_CTRL_FID appears at the start of each decision. A successful lookup is therefore not guaranteed after a handled exception.
+
+When NVL(L_CTRL_FID,0) != 0, read GL_JOURNAL_LINES with TX_FID = L_CTRL_FID and JE_STATUS = P. LEFT JOIN CS_ACCOUNT by customer/account-subaccount; the WHERE predicate on ACC_TYPE restricts the result to matching interest and penalty account types. The query uses NVL(ENTERED_CR,0), not net debit/credit, and does not independently scope the joined accounts by loan document or branch.
+
+| Matched account type | Assigned prior-write-off variable |
+|---|---|
+| INT or INT_TRS | L_INT_WRITTEN_OFF (shared variable) |
+| OVD_INT | L_OVD_INT_WRITTEN_OFF |
+| NPL_INT | L_NPL_INT_WRITTEN_OFF |
+| NPL_OVD_INT | L_NPL_OVD_INT_WRITTEN_OFF |
+| PEN_MAIN / PEN_INT | Corresponding ordinary penalty write-off variable |
+| NPL_PEN_MAIN / NPL_PEN_INT | Corresponding NPL penalty write-off variable |
+| OVD_CALC_INT / NPL_OVD_CALC_INT | L_OVD_CALC_INT_WOFF / L_NPL_OVD_CALC_INT_WOFF |
+
+Each matched row overwrites its variable; no SUM, ORDER BY or per-decision clearing of these variables is visible in the entry/reset section. Multiple journal rows for one type, or both INT and INT_TRS, need not produce an aggregate of all prior credits. This is a source-level observation requiring data and runtime verification.
+
+Source: Body 5975–6063.
+
+##### 22. DD: post-death GNI calculation and payment history
+
+Iterate LOAN_ACCOUNTS rows for the document, projecting absolute NVL-normalized ordinary and NPL INT, OVD_INT, PEN_MAIN and PEN_INT balances, plus INT_TRS. Query LOAN_OPERATION_HISTORY by the same document, TRN_DATE >= DEATH_DATE and TRN_TYPE != D. NULL transaction type does not qualify under that predicate. There is no explicit upper date bound or migration cutoff in this GNI history query.
+
+Define P as the operation set AUTO_PAYMENT, PAYMENT, CLOSE, WOFF_PAYMENT. Each history variable is a SUM of a CASE that returns zero for unrelated operations:
+
+| Record field | Relevant operations | Per-row expression |
+|---|---|---|
+| INT_CALCULATED | INT_CALCULATION | Signed NVL(INT_AMOUNT,0) + NVL(OVD_INT_AMOUNT,0) |
+| OVD_INT_CALC | INT_CALCULATION, OVERDUE | Signed OVD_CALC_INT_AMOUNT |
+| TRS_INT_CALC | INT_CALCULATION, OVERDUE | Signed TRS_CALC_INT_AMOUNT |
+| INT_OVERDUED | OVERDUE | ABS(NVL(INT_AMOUNT,0) + NVL(INT_TRS_AMOUNT,0)) |
+| INT_PAID | P | ABS(INT_AMOUNT) + ABS(NPL_INT_AMOUNT) |
+| OVD_INT_PAID | P | ABS(OVD_INT_AMOUNT) + ABS(NPL_OVD_INT_AMOUNT) + ABS(NPL_INT_TRS_AMOUNT) |
+| OVD_CALC_INT_PAYED | P | ABS(OVD_CALC_INT_AMOUNT) |
+| TRS_INT_PYMT | P | ABS(INT_TRS_AMOUNT) |
+| TRS_CALC_INT_PAYMENT | P | ABS(TRS_CALC_INT_AMOUNT) |
+| PEN_MAIN_CALC / PEN_INT_CALC | INT_CALCULATION | Signed corresponding ordinary penalty field |
+| PEN_MAIN_PEYED / PEN_INT_PAYED | P | ABS of corresponding ordinary penalty field |
+| L_MIG_INT_AMNT | MIGRATION_MAIN | Signed INT_AMOUNT |
+
+All component fields in the expressions are NVL-normalized before addition or ABS. An empty history result produces NULL aggregates. The migration amount is loaded into the record but does not appear in the subsequent active DD total-calculation expression. The history scope differs from the initial ED query and the commercial refund query.
+
+Source: Body 6064–6224.
+
+##### 23. DD: pre-migration IBS history
+
+The procedure-local L_MIG_DATE starts at 8 November 2025. If TO_DATE(DEATH_DATE,'DD.MM.YY') < L_MIG_DATE, decrement L_MIG_DATE by one day before reading historical accounts. This is a mutation of the procedure-local date, not a fixed expression for the end date of each individual lookup. The same local survives within the invocation across cursor iterations; repeated qualifying decisions can decrement the date again. If DEATH_DATE is already a DATE, the TO_DATE call introduces implicit date-to-character conversion and potential NLS dependence.
+
+Select original account identifiers from CS_ACCOUNT for the document, limited to INT, OVD_INT, PEN_MAIN and PEN_INT. For each non-NULL projected original account, call IBS.GET_CRD_PERC_ACCOUNTING_SUM twice:
+
+| Purpose | Debit selector | Credit selector |
+|---|---|---|
+| Calculated amount | Original account | NULL |
+| Paid amount | NULL | Original account |
+
+Pass DEATH_DATE as the beginning and the decremented local migration date as the end. Exact endpoint semantics are delegated. Each result is assigned directly to its corresponding L_*_CALC or L_*_PAYED variable; there is no accumulation across multiple accounts of the same category and no explicit per-decision zeroing of all such variables in the reviewed entry/reset code. No separate currency conversion is performed in these calls.
+
+Source: Body 6225–6318.
+
+##### 24. DD: compare previous ED credits with post-death calculations
+
+Define W as the NVL-normalized sum of the ten write-off variables in section 21. Define C as the NVL-normalized sum of GNI INT_CALCULATED, OVD_INT_CALC, TRS_INT_CALC, PEN_MAIN_CALC, PEN_INT_CALC, plus the four IBS calculation variables (INT, OVD_INT, PEN_MAIN and PEN_INT). These are signed calculation amounts, not absolute individual balances.
+
+| Predicate | Action |
+|---|---|
+| W > C | EXIT the LOAN_ACCOUNTS loop |
+| C > 0 and W < C | Enter refund and correction blocks |
+| Otherwise, including W = C | No refund or correction inside this comparison |
+
+The EXIT does not return from APPLY_COURT_DECISION or skip all later category registration. It exits the current account loop. There is no simple remaining-budget variable C - W used to cap all the subsequent journal entries; the individual formulas govern the selected amounts.
+
+For example, assuming W = 120 and C = 100, the account loop exits without entering these correction blocks. For W = 100 and C = 100, neither active branch stages a correction. With W = 20 and C = 100, the detailed refund/correction paths below are entered; this does not guarantee that exactly 80 is staged.
+
+Source: Body 6320–6353 and enclosing account loop through 8079.
+
+##### 25. DD: refund post-death payments
+
+Within the strict W < C, C > 0 branch, prepare the following transfers in order. Debit the ordinary loan subaccount and credit L_PYMT_ACC, using the loan's branch and customer on both sides (unlike the separate facility branch/customer used in the ED principal bridge). The transfer records use equal debit and credit amounts and NULL local-currency amount fields. Descriptions identify debt correction and use NVL(DECISION_DESC,COMMENTS).
+
+| Order | Debit subaccount | Gate / transfer amount |
+|---:|---|---|
+| 1 | PEN_INT_ACC | GNI paid != 0 or NVL(IBS paid,0) != 0; GNI PEN_INT_PAYED + NVL(IBS paid,0) |
+| 2 | PEN_MAIN_ACC | Corresponding nonzero paid gate; GNI PEN_MAIN_PEYED + NVL(IBS paid,0) |
+| 3 | OVD_INT_ACC | Corresponding nonzero paid gate; GNI OVD_INT_PAID + NVL(IBS paid,0) |
+| 4 | INT_TRS_ACC | GNI TRS_INT_PYMT != 0; ABS(NVL(TRS_INT_PYMT,0)) |
+| 5 | TRS_CALC_INT_ACC | GNI TRS_CALC_INT_PAYMENT != 0; ABS(NVL(TRS_CALC_INT_PAYMENT,0)) |
+| 6 | OVD_CALC_INT_ACC | GNI OVD_CALC_INT_PAYED != 0; ABS(NVL(OVD_CALC_INT_PAYED,0)) |
+| 7 | INT_ACC | GNI INT_PAID != 0 or NVL(IBS paid,0) != 0; NVL(GNI INT_PAID,0) + NVL(IBS paid,0) |
+
+The first three sums do not NVL-normalize the GNI field in the amount assignment, although the gate can be true on the IBS side. There is no universal positive-net-amount check or cap by C - W. The ordinary account fields are used even where the GNI aggregates include NPL payments. These are collection entries, not direct balance updates or evidence of posting.
+
+The INT refund block also stages an income-to-INT_ACC pair regardless of whether the contract is WOFF, using matrix MAIN / INT_INCOME and amount K = GREATEST(0,NVL(IBS INT calculation,0) + NVL(IBS OVD_INT calculation,0) - ABS(NVL(NPL_INT_AMOUNT,0) + NVL(NPL_OVD_INT_AMOUNT,0))). It saves K as L_IBS_DEDUCTION after the optional reserve entries. The pair is appended even when K is zero. The later INT balance formula subtracts NVL(L_IBS_DEDUCTION,0).
+
+Source: Body 6354–7446.
+
+##### 26. DD: WOFF reserve and expense accounting accompanying refunds
+
+Inside the applicable refund gates, LOAN_STATUS = WOFF activates additional reserve-related records for PEN_INT, PEN_MAIN, OVD_INT, OVD_CALC_INT and INT. The analogous reserve blocks for INT_TRS and TRS_CALC_INT are commented out and are not executed.
+
+Resolve original reserve and expense account identifiers through GAIA.RESERVE_CALC_PKG.GET_RSV_ACCOUNT_BY_ACC_TYPE with contract number, account type and EXP_FLAG 0/1. For OVD_CALC_INT use the OVD_INT mapping. Resolve both identifiers to ACCOUNT_ID through GL_ACCOUNT_SUB_BALANCE. Lookup exceptions in the latter block write a reserve/expense lookup error to the upload log; the adjacent raise is commented out. The reserve-package calls themselves precede that handler. No explicit fresh-account reset is shown in these blocks.
+
+Let r = L_CCY_RATE, H = the relevant GNI paid amount plus NVL(IBS paid,0), and for the INT path define Q = GREATEST(0,H + ABS(NVL(NPL_INT_AMOUNT,0) + NVL(NPL_OVD_INT_AMOUNT,0)) - (NVL(IBS INT calculation,0) + NVL(IBS OVD_INT calculation,0))). In the INT Q expression the GNI paid field is not NVL-normalized. The additional accounting sequence is:
+
+| Group | Expense → reserve | Reserve → ordinary account | NPL account → currency counter |
+|---|---|---|---|
+| PEN_INT | H × r on both sides | H × r on both sides | H × r on both sides |
+| PEN_MAIN | GREATEST(0,H) × r on both sides | Debit GREATEST(0,H) × r; credit GREATEST(0,H) | GREATEST(0,H) on both sides |
+| OVD_INT | H × r on both sides | H × r on both sides | No separate active pair in this refund block |
+| OVD_CALC_INT | ABS(GNI paid) × r on both sides | Same amount on both sides | Same amount on both sides |
+| INT | Q × r on both sides | Debit Q × r; credit Q | Q on both sides |
+
+Reserve/expense subaccounts use the local-currency convention; the currency counter uses 9000 + loan currency ID. These records use NULL DR_AMOUNT_LC and CR_AMOUNT_LC. Several pairs intentionally differ in transaction amounts between sides as written; the source does not independently validate currency/account compatibility. The PEN_MAIN and INT expressions contain inactive commented-out alternatives; the table reflects the active formulas only.
+
+Source: Body 6384–6525, 6559–6682, 6715–6808, 7139–7258, 7322–7443.
+
+##### 27. DD: ordinary-status correction of post-death penalties and accrued interest
+
+After the refund blocks, LOAN_STATUS != WOFF selects the normal correction path. A NULL status does not satisfy this inequality and falls into the subsequent ELSE, which is ordinarily the WOFF path.
+
+The first two correction groups are PEN_INT and PEN_MAIN. Enter the corresponding gate if the prior write-off is nonzero or the sum of IBS and GNI calculated penalty is nonzero. Stage the matrix income-to-loan penalty account pair with amount NVL(IBS calculation,0) + NVL(GNI calculation,0) - NVL(prior write-off,0). Use matrix OVD_MAIN / PEN_INT_INCOME or PEN_MAIN_INCOME respectively. The signed result is not clamped and the gate does not require the result itself to be nonzero.
+
+For transit accrued interest (TRS_CALC_INT), enter when either the GNI calculated amount or corresponding paid amount is nonzero. Define B = ABS(NVL(current TRS_CALC_INT_AMOUNT,0)), P = NVL(TRS_CALC_INT_PAYMENT,0), C = NVL(TRS_INT_CALC,0). Compute real = B + P, final = GREATEST(0,B - (C + P)), deduction = real - final. Stage matrix OVD_MAIN / INT_INCOME to TRS_CALC_INT_ACC only if deduction > 0.
+
+For overdue accrued interest (OVD_CALC_INT), enter when its GNI calculation or paid amount is nonzero. Read the actual account balance through GLBL_BAKIYE.ACCOUNT_BALANCE using loan branch/customer/account. Set real = NVL(ABS(account balance),0) + NVL(GNI paid,0); final = real - GNI calculated; deduction = real - final. There is no GREATEST on this final balance and the GNI calculated value in the subtraction is not NVL-normalized. Stage matrix OVD_MAIN / INT_INCOME to OVD_CALC_INT_ACC when deduction != 0.
+
+All these correction records use equal transaction amounts, NULL local-currency amounts and loan customer/branch coordinates. They are appended to the existing collection.
+
+Source: Body 7450–7627.
+
+##### 28. DD: overdue interest final-balance decision
+
+The OVD_INT correction gate is true if any of the following is nonzero after the indicated NVL handling: GNI OVD_INT_PAID, prior OVD_INT write-off, GNI OVD_INT_CALC, IBS OVD_INT calculation minus prior OVD_CALC_INT write-off, GNI INT_OVERDUED or IBS INT calculation.
+
+For the following equations, let:
+- B = ABS(NVL(current OVD_INT_AMOUNT,0)); M = ABS(NVL(current INT_AMOUNT,0)).
+- C = NVL(GNI INT_CALCULATED,0) + NVL(IBS INT calculation,0).
+- U = NVL(GNI INT_OVERDUED,0); P = NVL(GNI OVD_INT_PAID,0); I = NVL(IBS OVD_INT paid,0); O = NVL(IBS OVD_INT calculation,0).
+- R = B + P.
+
+Evaluate the nested CASE in the exact priority order:
+
+| Order | Condition | Final overdue interest F |
+|---:|---|---|
+| 1 | B = 0 and GREATEST(0,R-C) > 0 and U > C | GREATEST(0,R-C) |
+| 2 | M = 0 and C <= U | GREATEST(0,B-C) |
+| 3 | C > M and U > 0 and B = 0 | B (zero) |
+| 4 | O > 0 and NVL(L_OVD_CALC_INT_FINAL,0) = 0 | GREATEST(0,B - (NVL(IBS INT calculation,0)+O)) |
+| 5 | Otherwise | GREATEST(0,B+I+P-C) |
+
+Set D = R - F. If B = 0 and R > F, save F to L_OVD_INT_ADDITION and replace D with R. The later proposed subtraction of L_OVD_INT_ADDITION from the INT deduction is commented out. When D > 0, append one pair debiting matrix OVD_MAIN / INT_INCOME and crediting OVD_INT_ACC for D + NVL(prior OVD_INT write-off,0). The gate checks D, not this final sum.
+
+Illustration: assume B=100, P=20, I=0, C=30, M=50, O=0 and no earlier special condition applies. F=90, R=120 and D=30. A prior OVD_INT write-off of 5 gives a staged amount of 35. This is an arithmetic example, not a runtime reconciliation.
+
+Source: Body 7630–7723.
+
+##### 29. DD: transit and regular interest final-balance decisions
+
+For INT_TRS, enter if GNI TRS_INT_PYMT != 0 or the current absolute INT_TRS balance is positive. Let B = ABS(NVL(INT_TRS_AMOUNT,0)), P = NVL(TRS_INT_PYMT,0), C = NVL(INT_CALCULATED,0). Compute real = B+P, final = GREATEST(0,B-C), deduction = real-final. Stage matrix OVD_MAIN / INT_INCOME to INT_TRS_ACC for a strictly positive deduction.
+
+Regular INT processing requires prior INT write-off nonzero or combined GNI/IBS INT calculation nonzero, and NVL(L_TRZ_INT_FINAL_BALANCE,0) = 0. It resets its three local real/final/deduction variables and computes:
+
+- T (total remaining interest) = sum of the individual absolute current INT, OVD_INT, OVD_CALC_INT and INT_TRS balances; plus GNI INT, OVD_INT, transit INT, overdue-accrued and transit-accrued payments and IBS INT paid; less GNI INT, overdue-accrued and transit-accrued calculations and IBS INT and overdue INT calculations. Every summand is NVL-normalized.
+- R = ABS(NVL(INT_AMOUNT,0)) + NVL(IBS INT paid,0) + NVL(GNI INT_PAID,0) - NVL(L_IBS_DEDUCTION,0).
+- C = NVL(GNI INT_CALCULATED,0) + NVL(IBS INT calculation,0); P = NVL(IBS INT paid,0) + NVL(GNI INT_PAID,0); B = ABS(NVL(INT_AMOUNT,0)); S = NVL(GNI TRS_INT_PYMT,0); D_O = NVL(L_OVD_INT_BALANCE_DEDUCTION,0); O = NVL(IBS OVD_INT calculation,0).
+
+The nested final-balance CASE is:
+
+| Order | Condition | Final regular interest F |
+|---:|---|---|
+| 1 | C > P and B != C-P and S > 0 | If T > 0 use T; otherwise GREATEST(0,B+P+S-C) |
+| 2 | Current OVD_INT balance zero, GREATEST(0,L_OVD_INT_REAL_BALANCE-C) > 0 and NVL(INT_OVERDUED,0) > C | GREATEST(0,R-(C-D_O)) |
+| 3 | C-D_O < 0 | R |
+| 4 | NVL(L_OVD_INT_FINAL_BALANCE,0) = 0 and O > 0 | GREATEST(0,R-(C-D_O)-O) |
+| 5 | Otherwise | GREATEST(0,R+NVL(IBS OVD_INT paid,0)-(C-D_O)) |
+
+Set L_INT_DEDUCTION = R-F. Let A = deduction + NVL(prior INT write-off,0). When A > 0 and deduction != 0, stage matrix MAIN / INT_INCOME to INT_ACC for A. When A < 0, reverse the debit/credit direction and stage ABS(A) from INT_ACC to the same income matrix. Equality stages neither; a positive A with zero deduction also stages nothing. Local-currency amounts are NULL.
+
+Several inputs to these CASE expressions depend on earlier conditional blocks; the source does not reset every preceding final-balance or deduction local on each decision. NULL and prior-iteration state therefore require testing rather than assuming each formula starts from a fresh zero state.
+
+Source: Body 7725–7921.
+
+##### 30. DD: WOFF residual account correction
+
+The ELSE of LOAN_STATUS != WOFF prepares additional NPL correction pairs after the refund/reserve handling, using the resolved currency counter as debit, the relevant NPL loan subaccount as credit, equal amounts and NULL local-currency fields.
+
+| Credit group | Gate | Amount |
+|---|---|---|
+| NPL_PEN_INT | Nonzero absolute current NPL penalty interest and NVL(IBS PEN_INT calculation,0) != 0 | LEAST(absolute current NPL_PEN_INT, NVL(IBS PEN_INT calculation,0)) |
+| NPL_PEN_MAIN | Nonzero NPL penalty principal or nonzero combined paid; and NVL(IBS PEN_MAIN calculation,0) != 0 | LEAST(NVL(GNI PEN_MAIN_PEYED,0)+NVL(IBS PEN_MAIN paid,0)+ABS(stored NPL_PEN_MAIN_AMOUNT), NVL(IBS PEN_MAIN calculation,0)) |
+| NPL_OVD_INT | Nonzero current absolute NPL overdue interest and COALESCE(IBS OVD_INT calculation, IBS INT calculation,0) != 0 | LEAST(absolute current NPL_OVD_INT, NVL(IBS OVD_INT calculation,0)+NVL(IBS INT calculation,0)) |
+| NPL_INT | Nonzero current absolute NPL interest and NVL(IBS INT calculation,0) != 0 | LEAST(absolute current NPL_INT, NVL(IBS INT calculation,0)) |
+
+After NPL_OVD_INT, set the IBS INT calculation local to zero only if the absolute NPL overdue interest balance strictly exceeds the combined IBS overdue and ordinary interest calculations. Equality does not clear it. COALESCE in the gate returns the first non-NULL value, including zero; it is not a sum or an OR of two nonzero checks. No uniform positive clamp is applied to the LEAST results; the NPL_PEN_MAIN expression also uses the raw stored balance inside ABS without NVL.
+
+Source: Body 7923–8079.
+
+##### 31. DD: category registration following the account loop
+
+After the account loop, count LOAN_CATEGORY rows for the document with CATEGORY_CODE = 749 and CATEGORY_END_DATE IS NULL. The count does not restrict subcategory. If zero, insert category 749/1 with the processing FID, DEATH_DATE as begin date, NULL FK_ID and end date, current user and decision number. An open category 749 of any subcategory suppresses the INSERT. This occurs even when the earlier comparison exits the account loop or stages no entries.
+
+Resolve GNI KRD product mappings for IBS codes 96, 87, 83, 71 and 106. If current product is in that mapped list, count open category 667/2 rows. Insert category 667/2 only when count is zero, using package L_DATE as begin date and the same processing FID, current user and decision number. The former end-date update is commented out. Actual product mappings and category names must be obtained from configuration.
+
+No direct journal posting or explicit COMMIT appears in the reviewed DD segment. The product-excluded branch begins at line 8177; common posting, interest stop, history and final control remain to be reviewed.
+
+Source: Body 8081–8176.
+
+**Reviewed source (partial):** current Body lines 19–8176 and 9536–9617; Specification lines 5–6. Further review starts at Body line 8177.
 
 **Signature**
 
@@ -594,7 +803,7 @@ procedure apply_court_decision(p_contract_no in varchar2, p_txfid in number);
 | `p_contract_no` | IN | Optional contract selector; NULL permits all qualifying non-NULL contracts within the input batch |
 | `p_txfid` | IN | Input decision-batch FID; distinct from newly allocated processing FID; NULL does not match pending rows |
 
-**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, LOAN_CATEGORY, CS_ACCOUNT, IBS.GET_CRD_PERC_ACCOUNTING_SUM, GLBL_FWK, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
+**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, LOAN_CATEGORY, CS_ACCOUNT, IBS.GET_CRD_PERC_ACCOUNTING_SUM, GLBL_FWK, GL_JOURNAL_LINES, GL_ACCOUNT_SUB_BALANCE, GAIA.RESERVE_CALC_PKG, GLBL_BAKIYE, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
 
 **Errors (partial review):** component-total mismatch, counter lookup failure, GNI history query failure and insufficient/equal current exposure update the upload status log; the adjacent explicit exception raises for the first three checks are commented out. Scalar lookups and other failures can propagate. Remaining procedure-level error and transaction handling will be documented after reviewing finalization.
 
