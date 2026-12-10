@@ -57,7 +57,25 @@
 
 **Description**
 
-Reads every row of `SP_LOAN_SUB_CATEGORY_PR` with a non-null `PROC_NAME`, constructs an anonymous PL/SQL block invoking `LOAN_CATEGORY_API.<configured name>`, and executes it with `EXECUTE IMMEDIATE`. Thus the enabled category jobs and their order come from configuration rather than a fixed list in this procedure. A malformed or unavailable configured routine can interrupt execution.
+Runs configured loan-category routines through dynamic PL/SQL. It is a dispatcher, not a category eligibility evaluator or a scheduler with an independently defined execution order.
+
+##### 1. Select configured routines
+
+Read SP_LOAN_SUB_CATEGORY_PR using the sole active predicate PROC_NAME IS NOT NULL. No additional validity, category-code, subcategory-code, date or document filter appears in this cursor. There is no DISTINCT or ORDER BY; duplicate configured rows can therefore trigger repeated invocations, and the routine does not guarantee a particular execution sequence.
+
+##### 2. Construct and execute the call
+
+For every selected row, concatenate the literal prefix "begin loan_category_api.", the stored PROC_NAME and the suffix " end;" into a local VARCHAR2(100) variable. Execute the resulting anonymous PL/SQL block using EXECUTE IMMEDIATE. The stored configuration must contain a syntactically suitable invocation fragment, including any required parentheses, arguments and statement terminator. The dispatcher does not append a semicolon between the configured fragment and END, bind arguments, or validate the routine against a fixed allowlist.
+
+For illustration only, a configured fragment set_charge_off_status; produces a call to the public SET_CHARGE_OFF_STATUS procedure with its declared defaults. The actual configured PROC_NAME values are not supplied, so the set of routines executed in production cannot be inferred from this example.
+
+##### 3. State, ordering and failure behavior
+
+Each call executes in the current session and can use the package's session state. The package-level L_DATE is initialized from GLBL.GETSYSDATE when the package state is instantiated; this dispatcher does not refresh it. There is no per-row exception handler, explicit COMMIT or ROLLBACK, or result aggregation. A malformed fragment, unavailable routine, string exceeding the local buffer, or propagated execution error can stop subsequent calls. Transaction effects are determined by the invoked routine and its delegates; this wrapper does not guarantee atomicity of the whole configured batch.
+
+An empty cursor returns normally without executing a call. Review configuration ownership and invocation text in the target environment rather than assuming a particular job order or default list.
+
+**Source reference:** current LOAN_CATEGORY_API Body lines 3–17; Specification line 3.
 
 **Signature**
 
@@ -69,9 +87,9 @@ procedure run_loan_category;
 
 None.
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** SP_LOAN_SUB_CATEGORY_PR, dynamic PL/SQL execution; configured LOAN_CATEGORY_API calls (actual targets require configuration review). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** No explicit local validation or exception handler; buffer, parse and called-routine errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-category-orchestration-and-classification)
 
@@ -82,7 +100,49 @@ None.
 
 **Description**
 
-Records a new category/subcategory for the specified loan in `LOAN_CATEGORY`, while end-dating the preceding category state using the supplied effective date (or logical system date). Transaction and user identifiers are carried into the category history when provided. This changes category history; it does not itself execute a payment or close the loan.
+Creates a new loan category history row after end-dating all currently open rows of the same document and category. It does not directly transfer money, update the loan's core status, or validate that the category is configured.
+
+##### 1. Close existing category rows
+
+UPDATE LOAN_CATEGORY where DOC_NO = P_DOC_NO, CATEGORY_CODE = P_CAT_CODE and CATEGORY_END_DATE IS NULL. Set CATEGORY_END_DATE to the package-level L_DATE, which is initialized from GLBL.GETSYSDATE when package state is instantiated (Body line 3). This is not P_START_DATE and is not a fresh logical-date lookup inside the procedure.
+
+Every matching open row is updated; the subcategory is not part of the predicate. Other categories of the same loan and already ended rows are unaffected by this UPDATE.
+
+The UPDATE is wrapped in a NO_DATA_FOUND handler that does nothing. Ordinary zero-row UPDATE does not raise NO_DATA_FOUND; therefore no existing open row is required and no row-count condition controls the subsequent INSERT.
+
+##### 2. Insert the replacement category
+
+Insert one row into LOAN_CATEGORY with the following explicitly populated columns:
+
+| Column | Value |
+|---|---|
+| CATEGORY_CODE | P_CAT_CODE |
+| CATEGORY_SUB_CODE | P_SUB_CAT_CODE |
+| DOC_NO | P_DOC_NO |
+| CATEGORY_BEGIN_DATE | P_START_DATE |
+| OPER_ID | NVL(P_USER_ID, GLBL_FWK.GET_USER_NAME) |
+
+The declared P_TX_FID parameter is not referenced by the active body. In particular, OP_TX_FID, FK_ID and CATEGORY_END_DATE are not explicitly supplied in this INSERT. Their resulting values depend on the deployed table defaults and triggers. Do not describe this method as recording a supplied transaction FID.
+
+##### 3. Effective dates and repeated requests
+
+The default P_START_DATE is GLBL.GETSYSDATE from the public declaration. An explicit start date is inserted as supplied, even if earlier or later than the date used to close the old rows. The method does not enforce equal boundaries, chronology, a single active row or a no-overlap rule.
+
+Example: assume the package-level date is 10 December 2026, an existing open category 702/subcategory 3, and a request for category 702/subcategory 4 with P_START_DATE = 12 December 2026. The existing row is end-dated 10 December, and the new row begins 12 December. This illustrates the two independent dates; it is not a runtime test or a statement about inclusive/exclusive category intervals.
+
+There is no check for the same existing subcategory: a repeated request can end-date current matching rows and insert another record, subject to schema constraints.
+
+##### 4. Private companion: SET_CATEGORY_CLOSE_DATE
+
+The Body-only procedure SET_CATEGORY_CLOSE_DATE accepts P_DOC_NO VARCHAR2, P_CAT_CODE NUMBER and P_CLOSE_DATE DATE DEFAULT NULL. It updates all open rows matching the document and category, assigning CATEGORY_END_DATE = NVL(P_CLOSE_DATE,L_DATE). Unlike SET_NEW_CATEGORY, it accepts an explicit end date and does not insert a new row. It has no row-count validation, explicit COMMIT, ROLLBACK or exception handler. It is absent from the Specification and is not a public API declaration. No active direct call site was found in the supplied Body by exact-name search; configured external invocation is not established.
+
+Private helper source: current Body lines 9508–9519.
+
+##### 5. Transaction and validation limits
+
+No explicit COMMIT or ROLLBACK in SET_NEW_CATEGORY. No mandatory-input, category-existence or document-existence check appears before DML. NULL document/category equality will not match ordinary rows in the UPDATE, but the INSERT still receives its supplied values. Schema constraints, user-name resolution and other failures can propagate; the caller owns rollback handling if an INSERT fails after the UPDATE. No database runtime test was performed.
+
+**Source reference:** current Body lines 9475–9506; Specification lines 21–26.
 
 **Signature**
 
@@ -94,16 +154,16 @@ procedure set_new_category(p_doc_no in varchar2, p_cat_code in number, p_sub_cat
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
-| `p_cat_code` | IN | New loan category code. |
-| `p_sub_cat_code` | IN | New loan subcategory code. |
-| `p_tx_fid` | IN | Transaction identifier used for history or accounting linkage. |
-| `p_start_date` | IN | Effective category date or historical payment search start date, depending on the routine. |
-| `p_user_id` | IN | User identifier associated with category change. |
+| `p_doc_no` | IN | Exact loan document for the old-row UPDATE and new-row INSERT; NULL is not a wildcard |
+| `p_cat_code` | IN | Category code used in both closing existing rows and inserting a new row |
+| `p_sub_cat_code` | IN | New subcategory code; does not restrict the preceding UPDATE |
+| `p_tx_fid` | IN | Declared transaction identifier; not used by the active implementation |
+| `p_start_date` | IN | New row begin date; default GLBL.GETSYSDATE; does not determine old-row end date |
+| `p_user_id` | IN | Inserted OPER_ID; NULL falls back to GLBL_FWK.GET_USER_NAME |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_CATEGORY, GLBL.GETSYSDATE (package date and default argument), GLBL_FWK.GET_USER_NAME; private SET_CATEGORY_CLOSE_DATE is a related but separate helper. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** No explicit business validation; schema/DML/user resolution errors may propagate. The NO_DATA_FOUND handler around UPDATE does not turn zero-row updates into an error. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-category-orchestration-and-classification)
 
@@ -114,7 +174,63 @@ procedure set_new_category(p_doc_no in varchar2, p_cat_code in number, p_sub_cat
 
 **Description**
 
-Reads active rules in `LOAN_CHARGE_OFF_PARAMETERS`, optionally filtered by `p_param_code`, and excludes parameter code `1`. It executes each rule's configured selection SQL to identify eligible loans, optionally scoped to `p_doc_no`, then uses the charge-off worklist and loan/category state to apply configured status changes. Eligibility therefore depends on current configuration and the selected loans, not a single hard-coded status condition.
+Builds a rule-driven charge-off candidate list and applies category 702 subcategory changes to selected loans. Despite its name, the active implementation directly changes the category table; it does not itself post a charge-off journal, change loan account types or update KRD_TEKLIF_DETAY.LOAN_STATUS.
+
+##### 1. Initialize processing identity
+
+At invocation, obtain one L_TX_FID from TRN_BROKER.GET_ID, capture GLBL.GETSYSDATE as L_SYSDATE and obtain the current user from GLBL_FWK.GET_USER_NAME. The same FID, date and user are reused across all candidates in this execution. No GLBL_TRANSACTION registration appears directly in this procedure.
+
+##### 2. Select rule definitions
+
+Read LOAN_CHARGE_OFF_PARAMETERS using VALID = Y, PARAM_CODE = NVL(P_PARAM_CODE,PARAM_CODE) and PARAM_CODE != 1. NULL P_PARAM_CODE therefore permits all non-NULL active codes other than 1 at the preparation stage. The public selector is VARCHAR2, whereas the dynamic block declares its rule code as NUMBER; the code relies on compatible values and conversions.
+
+There is no ORDER BY, no fixed list of qualifying product/status codes beyond the exclusion, and no direct loan-closure filter independent of the configured PARAM_QUERY.
+
+##### 3. Build the candidate worklist
+
+For each rule, construct an anonymous PL/SQL block in L_SQL, declared using LOAN_CHARGE_OFF_PARAMETERS.PARAM_QUERY%TYPE. Bind the captured logical date, selected rule code and optional document to local variables in that block. Concatenate the stored PARAM_QUERY into the document-membership subquery.
+
+Insert into LOAN_CHARGE_OFF_LIST by positional SELECT from KRD_TEKLIF_DETAY with these six values: NULL, processing date, SENED_NO, SUBE_KOD, MUSTERI_NO and rule code. Column names are not explicitly provided by the INSERT; physical positional compatibility must be confirmed from the schema.
+
+A loan qualifies when:
+- No worklist row already exists with the same TRN_DATE and DOCUMENT_NO.
+- Its SENED_NO matches the optional document selector using equality to NVL.
+- Its SENED_NO is returned by the configured PARAM_QUERY.
+
+The duplicate check does not include rule code. If multiple rules match the same loan during one run, the first successful insertion can block later rules for that same date/document; rule order is not guaranteed. This is a source-level selection property, not proof of a uniqueness constraint or concurrency protection.
+
+The configured query text is executable SQL, not a bind value. The actual eligibility predicates, their correctness and access restrictions require configuration inspection. The block catches execution errors inside the INSERT and invokes R with a message identifying the rule code and asking that its SELECT be checked. Parse or other failures outside that handler can propagate. After EXECUTE IMMEDIATE, call P(L_SQL); the actual behavior of this external utility is not established by the package.
+
+##### 4. Read same-date worklist candidates
+
+Read all LOAN_CHARGE_OFF_LIST rows matching TRN_DATE = L_SYSDATE, USED_PARAM_CODE = NVL(P_PARAM_CODE,USED_PARAM_CODE) and DOCUMENT_NO = NVL(P_DOC_NO,DOCUMENT_NO). This stage is not limited to rows inserted by the current invocation. It does not repeat VALID = Y or PARAM_CODE != 1, and does not re-run the configured eligibility query.
+
+Consequently preexisting same-date candidates can be applied, including a stored code 1 when the requested selector permits it. A NULL stored code/document does not satisfy its corresponding equality predicate. No worklist cleanup, processed flag or row lock is performed here.
+
+##### 5. Determine the target subcategory
+
+| Worklist USED_PARAM_CODE | Target CATEGORY_CODE | Target CATEGORY_SUB_CODE |
+|---|---:|---:|
+| 3 | 702 | 4 |
+| Other non-NULL code | 702 | 3 |
+
+These are the exact active mappings. Human-readable subcategory names or regulatory meaning must be verified from the category configuration; the code alone establishes the numeric mappings.
+
+##### 6. Apply category mutation
+
+UPDATE LOAN_CATEGORY for the candidate document and CATEGORY_CODE = 702, setting CATEGORY_SUB_CODE to the derived value, OP_TX_FID = L_TX_FID and CATEGORY_BEGIN_DATE = L_SYSDATE. The predicate does not restrict CATEGORY_END_DATE IS NULL. Therefore matching historical/ended rows as well as currently open rows may be updated; existing end dates and OPER_ID are not changed.
+
+If SQL%ROWCOUNT = 0, INSERT the category code, derived subcategory, document, NULL FK_ID, current FID, begin date, NULL end date and current user. Unlike SET_NEW_CATEGORY, this is an update-in-place or insert operation, not an end-date-and-insert history pattern.
+
+Example: a same-date candidate for document A with code 3 changes matching category 702 rows to subcategory 4; a candidate with code 2 changes them to subcategory 3. If no 702 row exists, the method inserts an open row with the applicable code. The example assumes valid configuration and no conflicting worklist entries.
+
+##### 7. Re-execution and transaction boundaries
+
+The worklist duplicate check suppresses a new candidate for an already listed date/document, but the second loop can apply that existing candidate again and overwrite its category FID/begin date. There is no explicit prevention of repeated category application or guarantee of deterministic conflict resolution.
+
+No explicit COMMIT, ROLLBACK, accounting call, final plan control or outer exception handler. Worklist and category DML remain subject to the caller's transaction and the behavior of external helpers. No runtime claim is made about rule SQL, actual affected rows, concurrency, or the R/P utility contracts.
+
+**Source reference:** current Body lines 8544–8653; Specification lines 7–8.
 
 **Signature**
 
@@ -126,12 +242,12 @@ procedure set_charge_off_status(p_param_code in varchar2 default null, p_doc_no 
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_param_code` | IN | Configured rule/parameter code; NULL selects all applicable rules. |
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
+| `p_param_code` | IN | Optional rule selector applied to preparation and same-date worklist reading; preparation excludes code 1 but worklist reading does not |
+| `p_doc_no` | IN | Optional document selector applied to both candidate preparation and category application |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_CHARGE_OFF_PARAMETERS, LOAN_CHARGE_OFF_LIST, KRD_TEKLIF_DETAY, LOAN_CATEGORY, TRN_BROKER.GET_ID, GLBL.GETSYSDATE, GLBL_FWK.GET_USER_NAME, dynamic PARAM_QUERY, R and P. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Dynamic INSERT handler invokes R with rule-code context; parse, conversion, DML and other errors may propagate; no outer rollback handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-category-orchestration-and-classification)
 
