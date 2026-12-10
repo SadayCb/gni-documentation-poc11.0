@@ -2,52 +2,63 @@
 
 [← Back to Overview](README.md)
 
-## Scope
+## Source scope
 
-This register lists principal **source-visible** service and database integration dependencies. It does not assert deployed grants, transitive dependencies or every possible target of dynamic SQL.
+All 14 public bodies and the private helper were scanned. **14 selected qualified external components** are listed below. Members include calls, globals, types and, for IBS, schema objects. Package-level GLBL.GETSYSDATE initialization and dynamic execution are described separately. No claim of deployed ownership, grants, transitive coverage or runtime resolution is made.
 
-## Architecture and dependency domains
-
-```mermaid
-flowchart LR
-  C[GAIA.LOAN_CATEGORY_API] --> L[LOAN_API]
-  C --> T[LOAN_TRANCHE_API]
-  C --> G[GLBL and TRN_BROKER]
-  C --> I[IBS / DWMAIN]
-  C --> Q[(Category and closure configuration)]
-```
-
-## Qualified service and package references
-
-| Service | Business role | Representative public API |
+| Component | Observed members | Entry points |
 |---|---|---|
-| `LOAN_API` | Shared entry types, accounting and loan operations, overdraft closure | [apply_court_decision](api-reference.md#apply-court-decision), [change_ov_status](api-reference.md#change-ov-status) |
-| `LOAN_TRANCHE_API` | Tranche collection types and tranche operation integration in court processing | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `TRN_BROKER` | Generates transaction identifiers | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `GLBL` / `GLBL_CCY` | Logical processing date, currency-rate lookup | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `GNI_UTILITY` | Batch-error lifecycle and per-object diagnostics | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `IBS` | Legacy credit accounting and interest/payment history functions | [is_payed](api-reference.md#is-payed), [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) |
-| `OAPI_CORE` | Mapping legacy IBS product codes to GNI products | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `LOAN_API` | `CHANGE_ACCOUNT_STATUS`, `CLEAR_ADDTIONAL_DATA`, `CREATE_LOAN_HISTORY`, `CREATE_OVERDRAFTS`, `DO_JOURNAL_ENTRY`, `DO_PLAN_CONTROL`, `FINALIZE_ADDTIONAL_PROCESS`, `GET_GL_ACC_ACTIVE_PASSIVE`, `GET_GL_ACC_FROM_MATRIX`, `GET_PLAN_PAYMENT_AMOUNT`, `GET_TRN_CALLER_ID`, `G_ENTRIES_LIST_REC`, `G_ENTRIES_LIST_TAB`, `G_LOAN_ACCOUNTS_REC_TYPE`, `G_LOAN_ACCOUNTS_TAB`, `TABLE_LOG_OPERATION` | [apply_court_decision](api-reference.md#apply-court-decision); [collect_payment](api-reference.md#collect-payment); [do_close_operation](api-reference.md#do-close-operation); [do_close_loans_ex](api-reference.md#do-close-loans-ex); [change_ov_status](api-reference.md#change-ov-status); [fill_acc_tab](api-reference.md#fill-acc-tab) |
+| `LOAN_TRANCHE_API` | `DO_TRANCHE_OPERATION`, `G_LOAN_TRANCHE_TAB` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `TRN_BROKER` | `GET_ID`, `REGISTER` | [apply_court_decision](api-reference.md#apply-court-decision); [set_charge_off_status](api-reference.md#set-charge-off-status); [do_close_operation](api-reference.md#do-close-operation); [do_close_loans_ex](api-reference.md#do-close-loans-ex) |
+| `GLBL` | `GETSYSDATE` | [apply_court_decision](api-reference.md#apply-court-decision); [set_charge_off_status](api-reference.md#set-charge-off-status); [collect_payment](api-reference.md#collect-payment); [do_close_operation](api-reference.md#do-close-operation); [do_close_loans_ex](api-reference.md#do-close-loans-ex); [set_new_category](api-reference.md#set-new-category) |
+| `GLBL_CCY` | `GET_CUR_RATE` | [apply_court_decision](api-reference.md#apply-court-decision); [collect_payment](api-reference.md#collect-payment) |
+| `GLBL_FWK` | `GET_USER_NAME` | [apply_court_decision](api-reference.md#apply-court-decision); [set_charge_off_status](api-reference.md#set-charge-off-status); [set_new_category](api-reference.md#set-new-category) |
+| `GLBL_HESAP` | `GET_ACCOUNT_PR` | [do_close_operation](api-reference.md#do-close-operation); [do_close_loans_ex](api-reference.md#do-close-loans-ex) |
+| `GLBL_BAKIYE` | `ACCOUNT_BALANCE` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `GNI_UTILITY` | `DELETE_BATCH_ERROR` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `IBS` | `ACCOUNT`, `ACCOUNT_CATEGORY_TYPE`, `CREDIT_CONTRACT`, `CREDIT_SETTLEMENT_LINK`, `DEPOSIT_CONTRACT`, `GET_CRD_PERC_ACCOUNTING_SUM`, `OBJECT_ACCOUNT` | [apply_court_decision](api-reference.md#apply-court-decision); [is_payed](api-reference.md#is-payed); [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs); [has_payment](api-reference.md#has-payment) |
+| `OAPI_CORE` | `GETGNIPRODUCTCODE` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `RESERVE_CALC_PKG` | `GET_RSV_ACCOUNT_BY_ACC_TYPE` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `KRD2204_0_API` | `G_CALLER`, `G_FID`, `G_TXFID`, `UPDATE_PAYMENT_PLAN` | [apply_court_decision](api-reference.md#apply-court-decision) |
+| `APEX_KRD2204_0_COLL_P` | `G_NEW_FID` | [apply_court_decision](api-reference.md#apply-court-decision) |
 
-## Dynamic and configured execution
+## Shared service contracts
 
-- [run_loan_category](api-reference.md#run-loan-category) dynamically executes procedure names read from `SP_LOAN_SUB_CATEGORY_PR.PROC_NAME`.
-- [set_charge_off_status](api-reference.md#set-charge-off-status) uses rule SQL from `LOAN_CHARGE_OFF_PARAMETERS.PARAM_QUERY`.
-- Auto-closure flows use `LOAN_EOD_AUTO_CLOSE_PARAMETERS`; the complete object graph depends on active configuration.
+| Integration | Source-visible purpose |
+|---|---|
+| [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry) | Conditional POST from court, collection and closure |
+| [LOAN_API.table_log_operation](../loan-api/api-reference.md#table-log-operation) | Category, interest-stop and standard-plan snapshots in court processing |
+| [LOAN_API.create_loan_history](../loan-api/api-reference.md#create-loan-history) | Court and automatic limit closure history |
+| [LOAN_API.finalize_addtional_process](../loan-api/api-reference.md#finalize-addtional-process) | Court additional metadata finalization |
+| [LOAN_API.do_plan_control](../loan-api/api-reference.md#do-plan-control) | Court configuration-dependent control |
+| [LOAN_TRANCHE_API.do_tranche_operation](../loan-tranche-api/api-reference.md#do-tranche-operation) | STOP_INT / ALLOCATE then COURT_DECISION / PAYMENT |
+| [LOAN_API.create_overdrafts](../loan-api/api-reference.md#create-overdrafts) | Explicit CLOSE_LOAN for CHANGE_OV_STATUS and standard closure; default mode for extended closure |
+| [LOAN_API.change_account_status](../loan-api/api-reference.md#change-account-status) | Account closure |
+| KRD2204_0_API / APEX_KRD2204_0_COLL_P | Standard plan update and session-level FID/caller context |
+| IBS / DWMAIN | Legacy aggregate service and remote history through DW2_USERS |
+| RESERVE_CALC_PKG | Reserve/expense account lookup for active WOFF refund branches |
 
-## Dependencies versus data model
+The cross-package links refer to the already documented shared interfaces, not a new audit of those package sources.
 
-See [Data Model](data-model.md) for tables and business object relationships. Dependencies here describe service calls and runtime integration; direct or indirect data writes must be analyzed separately.
+## Dynamic execution and shared state
+
+- RUN_LOAN_CATEGORY dispatches stored PROC_NAME fragments; no explicit active-flag filter or ORDER BY.
+- SET_CHARGE_OFF_STATUS inserts worklist candidates using PARAM_QUERY; DO_CLOSE_OPERATION embeds closure selection predicates and DO_CLOSE_LOANS_EX expects a complete configured query fragment. Their contracts are not interchangeable.
+- Package initialization captures L_DATE through GLBL.GETSYSDATE and fixed L_MIG_DATE; APPLY_COURT_DECISION has its own mutable migration date. G_DOC_NO is declared without an initializer and no assignment is present in the supplied Body.
+- Unqualified helpers R and P, types (including CREATE_SCHEDULE_PARAMETRS), database links and trigger effects need deployed metadata review.
 
 ## Oracle metadata verification
 
 ```sql
 SELECT referenced_owner, referenced_name, referenced_type
-  FROM all_dependencies
- WHERE owner = :schema_name
-   AND name = 'LOAN_CATEGORY_API'
-   AND type = 'PACKAGE BODY'
- ORDER BY referenced_owner, referenced_name;
+FROM all_dependencies
+WHERE owner = :schema_name
+  AND name = 'LOAN_CATEGORY_API'
+  AND type = 'PACKAGE BODY'
+ORDER BY referenced_owner, referenced_name;
 ```
+
+See [Data Model](data-model.md) for database access. No target database connection was available.
 
 [← Back to Overview](README.md)
