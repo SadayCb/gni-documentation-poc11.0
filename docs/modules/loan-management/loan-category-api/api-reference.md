@@ -265,7 +265,7 @@ procedure set_charge_off_status(p_param_code in varchar2 default null, p_doc_no 
 
 Processes pending court-decision rows and prepares loan debt corrections, accounting entries and category-related operations. The implementation has decision-type and product-specific paths; it is not a universal write-off formula.
 
-**Review status:** Partial deep review — phases 5.1–5.6 completed; standard/commercial ED, DD history and correction, and associated category registration are documented. Current DD review covers Body 5975–8176. Remaining product exclusions and common posting/finalization require review. Prepared entries are not proof of posting.
+**Review status:** All nine planned business-rule segments documented against the current supplied package; synchronization and independent source verification pending. The final product exclusions, posting, STOP_INT, tranche/standard plan application, history and process-status paths are described in sections 32–40. No Oracle execution was performed.
 
 ##### 1. Batch identity and pending decision selection
 
@@ -315,7 +315,7 @@ The reviewed path has no independent nonzero/positive FX-rate validation. Later 
 
 Only inside KDATE IS NULL does the reviewed path call LOAN_API.TABLE_LOG_OPERATION for table LOAN_CATEGORY, mode LOGGING, using the newly allocated L_PTX_FID and current document.
 
-The following accounting branch requires URUN_KOD NOT IN (50039,50040), and its first decision path is PR_TYPE = ED. A NULL product or decision type does not satisfy these exact predicates. The alternative product, closed-loan and DD paths are outside this review segment and will be described separately; do not interpret the initial gate as a return from the entire procedure.
+The following accounting branch requires URUN_KOD NOT IN (50039,50040), and its first decision path is PR_TYPE = ED. A NULL product or decision type does not satisfy these exact predicates. The alternative product, closed-loan and DD paths are described in sections 21–39; do not interpret the initial gate as a return from the entire procedure.
 
 ##### 5. ED: post-decision payment history
 
@@ -418,7 +418,7 @@ Each pair uses transaction amount A on both sides and local amount A × L_CCY_RA
 
 Example: assuming a remaining difference 70, OVD_MAIN balance magnitude 50 and MAIN balance magnitude 100, the overdue principal group stages three pairs of 50 and leaves difference 20. The regular principal group stages three pairs of 20 and sets the difference to zero. The sum of the gross journal-pair amounts is not the principal correction amount.
 
-The reviewed range contains no final assertion that the difference is zero or that the sum of staged corrections reconciles to the adjusted debt. Several exposure buckets have no corresponding separate standard correction group in this range (for example FROZEN_INT_AMOUNT and MAIN_TRS_AMOUNT). Later stages will be checked before drawing conclusions about complete procedure behavior.
+The reviewed range contains no final assertion that the difference is zero or that the sum of staged corrections reconciles to the adjusted debt. Several exposure buckets have no corresponding separate standard correction group in this range (for example FROZEN_INT_AMOUNT and MAIN_TRS_AMOUNT). The subsequent posting and control stages are documented in sections 33–39.
 
 ##### 12. Commercial ED: product scope and second debt adjustment
 
@@ -567,7 +567,7 @@ The three-entry bridge is the same pattern described in section 11: INT_ACC to f
 
 For NPL_LP_MAIN the full branch uses the signed stored amount (not ABS) for debit/credit and its rate-multiplied local amounts, but subtracts ABS(balance) from D. Its partial branch uses ABS(D). For LP_MAIN the full and partial branches use the ordinary bridge amounts and loan FX rate; they do not replicate the standard ED special legal-account treatment in section 9. No universal currency conversion across all legal-balance calculations should be inferred.
 
-No final explicit assertion that D is zero occurs at the end of this reviewed commercial branch. The later common posting and validation stages remain outside the current review.
+No final explicit assertion that D is zero occurs at the end of this reviewed commercial branch. The later common posting and validation stages are documented in sections 33–39.
 
 Source: Body 5156–5932.
 
@@ -784,11 +784,176 @@ After the account loop, count LOAN_CATEGORY rows for the document with CATEGORY_
 
 Resolve GNI KRD product mappings for IBS codes 96, 87, 83, 71 and 106. If current product is in that mapped list, count open category 667/2 rows. Insert category 667/2 only when count is zero, using package L_DATE as begin date and the same processing FID, current user and decision number. The former end-date update is commented out. Actual product mappings and category names must be obtained from configuration.
 
-No direct journal posting or explicit COMMIT appears in the reviewed DD segment. The product-excluded branch begins at line 8177; common posting, interest stop, history and final control remain to be reviewed.
+No direct journal posting or explicit COMMIT appears in the reviewed DD segment. The product-excluded branch begins at line 8177; common posting, interest stop, history and final control are documented in sections 32–39.
 
 Source: Body 8081–8176.
 
-**Reviewed source (partial):** current Body lines 19–8176 and 9536–9617; Specification lines 5–6. Further review starts at Body line 8177.
+##### 32. Product exclusion and category-only preparation
+
+The ELSE of the open-loan product predicate URUN_KOD NOT IN (50039,50040) bypasses the earlier detailed ED/DD accounting-entry construction. A NULL product code also fails that predicate and enters the ELSE under PL/SQL conditional semantics. This is an accounting-preparation exclusion, not an unconditional return from the procedure.
+
+| Decision type | Open category existence check | Insert when absent |
+|---|---|---|
+| ED | Document, category 743, subcategory 2, end date NULL | 743/2, begin date DECISION_DATE |
+| DD | Document, category 749 (any subcategory), end date NULL | 749/1, begin date DEATH_DATE |
+| Other / NULL | Neither branch selected | No decision-specific category in this block |
+
+The inserted records use L_PTX_FID as OP_TX_FID, NULL FK_ID and end date, GLBL_FWK.GET_USER_NAME and the decision number. The former end-dating UPDATE is commented out. The 667/2 DD mapped-product logic in section 31 belongs to the earlier non-excluded-product branch and is not repeated here.
+
+After either product path, still inside the KDATE IS NULL block, count open category 703 rows for the document without a subcategory predicate. If none exists, insert 703/1 with package L_DATE as begin date, the processing FID, NULL FK_ID/end date, current user and decision number. This common category step is not gated by PR_TYPE, journal count or a separate maturity comparison. A preexisting open category of any subcategory suppresses the insertion.
+
+| Category | Date on insertion | Existing open row that suppresses insertion |
+|---|---|---|
+| 743/2 | Decision date | 743/2 |
+| 749/1 | Death date | Any 749 |
+| 667/2 | Package logical date | 667/2 (mapped non-excluded DD products only) |
+| 703/1 | Package logical date | Any 703 |
+
+The open-loan gate ends after the upload-log status update. No direct commitment of these category rows is performed here.
+
+Source: Body 8177–8304; see also 5933–5974 and 8081–8176 for the earlier category blocks.
+
+##### 33. Upload status and common transaction registration
+
+For KDATE IS NULL, set SS_KRD22060_0_LOG.OP_STATUS to OK using input batch FID and contract. This update is unconditional within that open-loan block after category processing; it can overwrite earlier nonfatal status messages from component mismatch, counter-account lookup or history checks. For a non-NULL KDATE set the status to the closed-loan message instead.
+
+Neither branch returns or continues to the next cursor record. After the IF ends, call TRN_BROKER.REGISTER with TX_FID and FID both equal to L_PTX_FID, table LOAN_COURT_DECISION, package KRD22060_0_API and NULL procedure. The FID was allocated once before the outer loop and reused by each selected decision, not freshly allocated per contract. The registered table name is the exact literal, distinct from the decision-list table name.
+
+This registration is outside both the KDATE and nonempty-entry gates. The active implementation does not explicitly verify the registered operation state at this point. The earlier commented status update is not the final process-status mutation.
+
+Source: Body 8293–8310.
+
+##### 34. Journal posting and pack classification
+
+Only if L_ACC_TAB.COUNT > 0, assign L_OUT_TX = L_PTX_FID and invoke [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry) with the prepared entries, COURT_DECISION caller ID, IN OUT transaction FID, POST mode and P_IS_EOD = N. This is not an EOD posting request. The local wrapper does not itself implement GL journal creation or accounting validation.
+
+Count GL_JOURNAL_LINES for the returned L_OUT_TX with JE_STATUS = P. If the count is nonzero, update NUMBERPACK to L_PACKNUMBER for all journal lines with that returned FID, not just the posted rows. Earlier detailed ED sets pack 321 and DD sets 322. The excluded-product branch does not assign a pack value, and no universal per-decision pack reset is shown.
+
+The posted-row count is a positive-existence gate, not an assertion that all entries were posted or that each posted row belongs to the current document. If no posted row exists, the procedure does not explicitly raise an error or stop common finalization. The input FID is shared across selected decisions, so previously existing posted rows for that FID may influence this test. Actual behavior of journal creation with a reused FID requires verification of the shared service and transaction data.
+
+Only within the positive-posted-count block initialize L_TRN_AMOUNT to zero and create a fresh L_LOAN_ACCOUNTS_TAB. When entry or posted-count gates are not satisfied, these two locals are not explicitly initialized/reset at this point.
+
+Source: Body 8312–8334.
+
+##### 35. Derive loan-account movements from posted journal rows
+
+Build a grouped movement cursor from posted GL_JOURNAL_LINES and CS_ACCOUNT. The join uses TO_NUMBER(journal CUSTOMER_NO) = account ACCOUNT_NO and journal ACCOUNT_NO = account ACCOUNT_SUB. It does not independently match branch. Require a non-NULL account LOAN_DOC_NO, account type not PYMT and journal TX_FID = L_PTX_FID (the original processing FID, rather than L_OUT_TX used by the preceding existence check).
+
+There is no predicate restricting account LOAN_DOC_NO to the current contract. Group by LOAN_DOC_NO, ACC_TYPE and ACCOUNT_SUB and retain groups whose signed amount sum is nonzero.
+
+Define A for each joined journal row using NVL-normalized entered debit DR and credit CR:
+
+| GL classification from LOAN_API.GET_GL_ACC_ACTIVE_PASSIVE | A |
+|---|---|
+| A | DR - CR |
+| All other values, including NULL | CR - DR |
+
+The row balance B is CS_ACCOUNT.DEBIT - CREDIT + DAILY_DEBIT - DAILY_CREDIT, without explicit NVL on these four fields. The grouped cursor returns:
+
+- amount = -SUM(A)
+- balance = MAX(B) - SUM(A)
+
+For account types INT or NPL_INT with returned amount < 0, further assign balance = balance - amount. This does not change the returned signed amount.
+
+For literal MAIN/NPL_MAIN, compare NVL(returned amount,0) with NVL([LOAN_API.get_plan_payment_amount](../loan-api/api-reference.md#get-plan-payment-amount)(current document, returned account type),0), using the delegated default date. When amount is greater than or equal to the scheduled amount set L_HAS_SCHEDULE_UPD_TYPE = Y. No corresponding assignment to N or NULL is made by this comparison, and the flag is not explicitly reset at the start of each selected decision.
+
+Append one LOAN_API.G_LOAN_ACCOUNTS_REC_TYPE for every retained group:
+
+| Record field | Assigned value |
+|---|---|
+| ACC_TYPE | Grouped account type |
+| BRANCH_NO / CUSTOMER_NO | Current contract SUBE_KOD / MUSTERI_NO |
+| ACCOUNT_NO | Grouped account subaccount |
+| BALANCE | Grouped balance, after the conditional interest adjustment |
+| PLAN_AMOUNT | NULL |
+| PYMT_AMOUNT | GREATEST(returned amount,0) |
+| PYMT_BRANCH_NO / PYMT_CUSTOMER_NO / PYMT_ACCOUNT_NO / TRANCHE_NO | NULL |
+
+The current contract's coordinates are applied even though the grouped query can return another linked document. Negative returned amounts become zero payment amounts, not negative collection payments.
+
+Select DISTINCT MAP_ACC_TYPE from LOAN_ACC_TYPE_MAPPING by exact ACC_TYPE into a scalar variable; no status predicate appears here. Exactly one distinct result is required. If mapping equals MAIN and returned amount is negative, assign L_TRN_AMOUNT = ABS(amount). Multiple qualifying groups overwrite rather than sum that value; the cursor has no ORDER BY.
+
+Illustration: assuming active classification A and a group with credit 40 and no debit, SUM(A) = -40, returned amount = 40, and collection PYMT_AMOUNT = 40. A group with debit 15 and no credit returns -15 and collection payment zero. If its mapping is MAIN, the latter sets L_TRN_AMOUNT to 15. The arithmetic is illustrative, not proof of the correct debit/credit treatment of a real account.
+
+Source: Body 8336–8403.
+
+##### 36. Stop-interest configuration and KRD2204 context
+
+Outside the open-loan, journal-entry and posted-row-count gates, assign L_OPER_TYPE = STOP_INT, KRD2204_0_API.G_CALLER = DIRECT, G_TXFID = L_PTX_FID and G_FID = APEX_KRD2204_0_COLL_P.G_NEW_FID. The procedure reads the collection package's current new FID; it does not visibly create a fresh header in this final block.
+
+Call [LOAN_API.table_log_operation](../loan-api/api-reference.md#table-log-operation) in LOGGING mode for LOAN_STOP_RATIO_INFO, the current document and processing FID. Delete all existing LOAN_STOP_RATIO_INFO rows for the current document. Insert one replacement row:
+
+| Column | Value |
+|---|---|
+| DOC_NO | Current loan document |
+| BEGIN_DATE | LEAST(package L_DATE, contract BITME_TAR) |
+| END_DATE | Contract BITME_TAR |
+| ACC_GROUP_TYPE | ALL |
+| CALC_INT_IN_STOP | N |
+
+This replaces all existing stop intervals for the document rather than appending one interval or preserving their individual settings. If the maturity is earlier than L_DATE, both boundaries equal maturity. A NULL maturity can produce NULL boundaries; no local guard validates them. No direct interest-accrual computation is executed by this INSERT.
+
+The closed-loan message, an unknown decision type, excluded product or absence of posted entries does not by itself skip this block. The active condition is broader than a comment describing maturity-limited processing. The final effects depend on successful snapshot/DML and downstream plan processing.
+
+Source: Body 8405–8427.
+
+##### 37. Tranche allocation, KRD2204 detail log and plan application
+
+When WITH_TRANCHE_INFO_YN = Y, call [LOAN_TRANCHE_API.do_tranche_operation](../loan-tranche-api/api-reference.md#do-tranche-operation) in ALLOCATE mode with operation STOP_INT, processing FID, document, NULL tranche selector, L_TRN_AMOUNT, the loan's SCHEDULE_UPDATE_TYPE, L_HAS_SCHEDULE_UPD_TYPE and the account/tranche collections. The supplied schedule-update type is IN OUT and the has-schedule-update flag is OUT in the shared documented interface; they are not immutable inputs. The actual collection and flag effects are delegated to the tranche service.
+
+After this conditional call, for either loan type, if L_LOAN_ACCOUNTS_TAB is non-NULL and nonempty, iterate FIRST through LAST and INSERT each element into SS_KRD2204_2_LOG. Store the common processing FID and current document plus the element's account type, branch, customer, subaccount, balance, plan amount, payment amount, payment routing coordinates and tranche number. The loop assumes usable contiguous indices; there is no explicit local deletion of existing detail rows for that FID/document before inserting.
+
+Then dispatch by tranche flag:
+
+| Loan configuration | Active calls |
+|---|---|
+| WITH_TRANCHE_INFO_YN = Y | LOAN_TRANCHE_API.DO_TRANCHE_OPERATION with operation COURT_DECISION, process PAYMENT, same FID/document/collections, NULL tranche selector, L_TRN_AMOUNT, schedule update fields and local L_SCHEDULE_PARAMETRS record |
+| All other values | Snapshot LOAN_PAYMENT_PLAN through LOAN_API.TABLE_LOG_OPERATION in LOGGING mode; call KRD2204_0_API.UPDATE_PAYMENT_PLAN with STOP_INT, document, transaction amount 0 and schedule update type only if L_HAS_SCHEDULE_UPD_TYPE = Y, otherwise NULL |
+
+The tranche path intentionally uses different operation labels for its allocation and application calls. The standard path passes literal zero transaction amount rather than L_TRN_AMOUNT. The local L_SCHEDULE_PARAMETRS is declared as a rowtype; no explicit field population is visible in the reviewed procedure. Do not infer its actual defaults or KRD2204's private behavior from this wrapper.
+
+The earlier nonempty-posted gate initializes the account collection only conditionally. Therefore a no-entry/no-posted decision can reach these operations with a NULL or previously populated collection, flag and amount depending on preceding execution. The tranche delegate may alter or initialize its IN OUT collections; no blanket conclusion about a successful no-account call is made. Shared service links identify existing documented interfaces, not a new audit of their source code.
+
+Source: Body 8429–8509.
+
+##### 38. Finalize history, configured plan control and decision status
+
+Call [LOAN_API.finalize_addtional_process](../loan-api/api-reference.md#finalize-addtional-process) with the current document and NULL offer ID. Then invoke [LOAN_API.create_loan_history](../loan-api/api-reference.md#create-loan-history) with operation COURT_DECISION, current document, fresh GLBL.GETSYSDATE, L_PTX_FID and mode I. This history date is obtained at the call, distinct from the package L_DATE used for category and stop configuration.
+
+Select every LOAN_OPERATION_DESC row with OPER_TYPE = COURT_DECISION and PLAN_CONTROL = Y. For each selected row invoke [LOAN_API.do_plan_control](../loan-api/api-reference.md#do-plan-control) with the current document and its default date. No matching configuration row means no plan-control call; multiple matches can trigger repeated calls. Any exemption or tranche delegation in that shared service belongs to its documented implementation.
+
+Finally UPDATE LOAN_COURT_DECISION_LIST by current CONTRACT_NO and input row TX_FID, setting PROCESS_STATUS = Y and PROCESS_TXFID = L_PTX_FID. The UPDATE does not restrict PROCESS_STATUS = N, PR_TYPE, decision number or a unique row ID. It does not set EXECUTE_DATE. Multiple decision rows for the same contract and input batch may be updated together; the pending cursor was already opened before this mutation.
+
+The final status update is not directly gated by a nonempty journal collection, successful positive posted-row count, an open contract or an accepted PR_TYPE. It is reached if the intervening operations complete normally. Accordingly, upload OK and decision PROCESS_STATUS Y are not independent proofs of complete accounting settlement.
+
+Source: Body 8511–8531.
+
+##### 39. Exception, state and transaction boundary
+
+The per-decision WHEN OTHERS captures SQLERRM into L_ERR_TXT and calls RAISE_APPLICATION_ERROR(-20001,SQLERRM). It does not explicitly log a new batch-error row, set decision process status to an error value, perform ROLLBACK, or continue to the next decision. The exception interrupts the normal loop. Assignment to the declared 1000-character error buffer can itself fail for a sufficiently long error. Initialization and pre-cursor batch registration/cleanup are outside that inner exception handler.
+
+There is no explicit active COMMIT or ROLLBACK in APPLY_COURT_DECISION itself. Transaction ownership is therefore external, including behavior of broker, journal, snapshot and schedule services. Earlier handled exceptions can change upload-log values without stopping execution; later statements can overwrite them. Do not promise all-or-nothing behavior or successful posting from the wrapper alone.
+
+The invocation-level FID, mutable local migration cutoff and scalar/collection values not explicitly reset at the start of each decision are important test dimensions. Use controlled target-schema fixtures and authorized accounting review before altering production PL/SQL.
+
+Source: Body 8533–8542; initialization and per-record resets at Body 19–180.
+
+##### 40. Implementation summary and verification scope
+
+| Phase | Source-observed responsibility |
+|---|---|
+| Intake | Pending batch selection, contract and payment coordinates, initial status messages |
+| ED standard | Post-decision payment reduction; ordered current-balance correction |
+| ED commercial | Component and second total adjustment, current and historical payment corrections |
+| DD | Prior ED credit lookup, post-death calculations/refunds, ordinary and WOFF-specific correction |
+| Categories | Decision-specific and common category insertion; explicit product exclusion |
+| Accounting | Conditional journal POST, posted-line classification and loan-account collection derivation |
+| Plan | Replacement interest-stop interval, tranche or standard plan application |
+| Finalization | Additional metadata, history, configured plan control, decision process-status update |
+
+The complete procedure is now organized into source-referenced business-rule sections. This is static documentation of the supplied implementation; it is not a correctness assertion, an accounting approval, or a target Oracle execution result. Independent reconciliation of prior review ranges, exact journal mappings, cross-package contracts, source-line boundaries and fixture-based behavior is part of the synchronization/verification stage.
+
+**Source reference:** current LOAN_CATEGORY_API Body lines 19–8542; shared IBS accessor lines 9536–9617; Specification lines 5–6. Final segment reviewed in this revision: Body 8177–8542.
 
 **Signature**
 
@@ -803,9 +968,9 @@ procedure apply_court_decision(p_contract_no in varchar2, p_txfid in number);
 | `p_contract_no` | IN | Optional contract selector; NULL permits all qualifying non-NULL contracts within the input batch |
 | `p_txfid` | IN | Input decision-batch FID; distinct from newly allocated processing FID; NULL does not match pending rows |
 
-**Dependencies (partial review):** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, LOAN_CATEGORY, CS_ACCOUNT, IBS.GET_CRD_PERC_ACCOUNTING_SUM, GLBL_FWK, GL_JOURNAL_LINES, GL_ACCOUNT_SUB_BALANCE, GAIA.RESERVE_CALC_PKG, GLBL_BAKIYE, TRN_BROKER, GNI_UTILITY, GLBL_CCY, OAPI_CORE, LOAN_API; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
+**Dependencies:** LOAN_COURT_DECISION_LIST, SS_KRD22060_0_LOG, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, SP_ACCOUNT_PR, LOAN_OPERATION_HISTORY, LOAN_CATEGORY, CS_ACCOUNT, GL_JOURNAL_LINES, GL_ACCOUNT_SUB_BALANCE, LOAN_ACC_TYPE_MAPPING, LOAN_STOP_RATIO_INFO, SS_KRD2204_2_LOG, LOAN_OPERATION_DESC, IBS.GET_CRD_PERC_ACCOUNTING_SUM, GLBL, GLBL_FWK, GLBL_CCY, GLBL_BAKIYE, GAIA.RESERVE_CALC_PKG, TRN_BROKER, GNI_UTILITY, OAPI_CORE, LOAN_API, LOAN_TRANCHE_API, KRD2204_0_API, APEX_KRD2204_0_COLL_P; [get_pymt_info_from_ibs](#get-pymt-info-from-ibs). See [Dependency register](dependencies.md).
 
-**Errors (partial review):** component-total mismatch, counter lookup failure, GNI history query failure and insufficient/equal current exposure update the upload status log; the adjacent explicit exception raises for the first three checks are commented out. Scalar lookups and other failures can propagate. Remaining procedure-level error and transaction handling will be documented after reviewing finalization.
+**Errors:** Several validation/lookup handlers update upload-log status without raising; the open-loan OK update can overwrite these messages. Other per-decision failures are re-raised as -20001 with SQLERRM; no explicit local rollback or continuation. Missing posted journal rows are not an explicit error gate for later finalization. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-court-decisions-and-accounting)
 
