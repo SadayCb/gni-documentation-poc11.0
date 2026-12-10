@@ -2,47 +2,94 @@
 
 [← Back to Overview](README.md)
 
-## Purpose and scope
+## Scope
 
-A source-backed register of **principal business objects** in the category, court-decision, charge-off and collection workflows. This is not a physical schema definition or an exhaustive SQL inventory. READ and WRITE describe observed access within the supplied package and are not foreign-key assertions.
+The complete 9,837-line supplied Body was scanned across 14 public bodies and one private helper. The register covers **38 named source-visible database objects** (GAIA-qualified and unqualified forms grouped), not verified physical tables or constraints. R = detected read; I = insert; U = update; D = delete; Ref = reference without a recognized SQL verb. Dynamic = explicit SQL text in a generated block, not an exhaustive inventory of configured SQL. Comments and quoted text were excluded from the lexical scan, with known dynamic statements added separately. A listed operation is conditional, not a guarantee of execution.
 
-## Object inventory by business domain
+## Object-to-method register
 
-| Object | Role in processing | Representative API |
+| Object | Role | Source-visible access |
 |---|---|---|
-| `SP_LOAN_SUB_CATEGORY_PR` | Configured category procedure dispatcher (`PROC_NAME`) | [run_loan_category](api-reference.md#run-loan-category) |
-| `LOAN_CATEGORY` | Category/subcategory records, current and end-dated state | [set_new_category](api-reference.md#set-new-category) |
-| `LOAN_CHARGE_OFF_PARAMETERS` | Active charge-off rules and configured selection SQL | [set_charge_off_status](api-reference.md#set-charge-off-status) |
-| `LOAN_CHARGE_OFF_LIST` | Candidates selected for charge-off processing | [set_charge_off_status](api-reference.md#set-charge-off-status) |
-| `KRD_TEKLIF_DETAY` | Loan master, contract and current status | [apply_court_decision](api-reference.md#apply-court-decision), [do_close_operation](api-reference.md#do-close-operation) |
-| `LOAN_ACCOUNTS` | Loan component balances | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `LOAN_COURT_DECISION_LIST` | Pending court decisions, debt component amounts and processing state | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `LOAN_COURT_DECISION_ACCOUNTING_INFO` | Stored debit/credit items for legal-decision processing | [inst_accounting_data](api-reference.md#inst-accounting-data), [fill_acc_tab](api-reference.md#fill-acc-tab) |
-| `SS_KRD22060_0_LOG` | Input and processing diagnostics for court decisions | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `LOAN_OPERATION_HISTORY` | Existing payments and operations after court decision date | [apply_court_decision](api-reference.md#apply-court-decision) |
-| `LOAN_EOD_AUTO_CLOSE_PARAMETERS` / `LOAN_EOD_AUTO_CLOSE` | Configured closure selection and worklist | [do_close_operation](api-reference.md#do-close-operation), [do_close_loans_ex](api-reference.md#do-close-loans-ex) |
-| `LOAN_PAYMENT_COLLECT_TEMP_LIST` | Candidate payment collection worklist | [collect_payment](api-reference.md#collect-payment) |
-| `LOAN_CATEGORY_EXCEPTION_LIST` | Exceptions affecting collection | [collect_payment](api-reference.md#collect-payment) |
-| `CS_ACCOUNT` | Account availability and balances | [collect_payment](api-reference.md#collect-payment) |
-| `LOAN_PORTFOLIO` | Loan type classification | [is_guaarantee](api-reference.md#is-guaarantee) |
-| `IBS.*` and `DWMAIN.DARHDOC_DBT` | Legacy payment and accounting movements | [has_payment](api-reference.md#has-payment), [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) |
+| `SP_LOAN_SUB_CATEGORY_PR` | Configured dispatcher | [run_loan_category](api-reference.md#run-loan-category) (R) |
+| `LOAN_CATEGORY` | Category history and active state | [apply_court_decision](api-reference.md#apply-court-decision) (R/I); [set_charge_off_status](api-reference.md#set-charge-off-status) (I/U); [set_new_category](api-reference.md#set-new-category) (I/U); private SET_CATEGORY_CLOSE_DATE (see [set_new_category](api-reference.md#set-new-category)) (U) |
+| `LOAN_CHARGE_OFF_PARAMETERS` | Charge-off rules and dynamic SQL | [set_charge_off_status](api-reference.md#set-charge-off-status) (R) |
+| `LOAN_CHARGE_OFF_LIST` | Same-date charge-off worklist | [set_charge_off_status](api-reference.md#set-charge-off-status) (R; dynamic R/I) |
+| `KRD_TEKLIF_DETAY` | Contract status, maturity, product, branch and limit metadata | [apply_court_decision](api-reference.md#apply-court-decision) (R); [set_charge_off_status](api-reference.md#set-charge-off-status) (dynamic R); [collect_payment](api-reference.md#collect-payment) (R); [do_close_operation](api-reference.md#do-close-operation) (R/U; dynamic R); [do_close_loans_ex](api-reference.md#do-close-loans-ex) (U); [fill_acc_tab](api-reference.md#fill-acc-tab) (R) |
+| `LOAN_ACCOUNTS` | Loan balance buckets and account coordinates | [apply_court_decision](api-reference.md#apply-court-decision) (R); [collect_payment](api-reference.md#collect-payment) (R) |
+| `KRD_TESIS` | Facility payment coordinates | [apply_court_decision](api-reference.md#apply-court-decision) (R); [collect_payment](api-reference.md#collect-payment) (R) |
+| `LOAN_COURT_DECISION_LIST` | Decision input and process status | [apply_court_decision](api-reference.md#apply-court-decision) (R/U) |
+| `LOAN_COURT_DECISION_ACCOUNTING_INFO` | Independent staged accounting-detail rows | [inst_accounting_data](api-reference.md#inst-accounting-data) (I); [fill_acc_tab](api-reference.md#fill-acc-tab) (R) |
+| `SS_KRD22060_0_LOG` | Upload diagnostic/status | [apply_court_decision](api-reference.md#apply-court-decision) (U) |
+| `LOAN_OPERATION_HISTORY` | Historical loan movements | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `LOAN_EOD_AUTO_CLOSE_PARAMETERS` | Configured closure query fragments | [do_close_operation](api-reference.md#do-close-operation) (R); [do_close_loans_ex](api-reference.md#do-close-loans-ex) (R) |
+| `LOAN_EOD_AUTO_CLOSE` | Closure worklist | [do_close_operation](api-reference.md#do-close-operation) (R/D; dynamic R/I); [do_close_loans_ex](api-reference.md#do-close-loans-ex) (R/U; dynamic I) |
+| `LOAN_PAYMENT_COLLECTION_INFO` | Transfer tracking and FID link | [collect_payment](api-reference.md#collect-payment) (R/I/U/D) |
+| `LOAN_PAYMENT_COLLECT_TEMP_LIST` | Collection candidates and OP_STATUS | [collect_payment](api-reference.md#collect-payment) (R/I/U/D) |
+| `LOAN_CATEGORY_EXCEPTION_LIST` | Product exclusion | [collect_payment](api-reference.md#collect-payment) (R) |
+| `CS_ACCOUNT` | Accounting coordinates, signed balances and legacy account IDs | [apply_court_decision](api-reference.md#apply-court-decision) (R); [collect_payment](api-reference.md#collect-payment) (R); [do_close_operation](api-reference.md#do-close-operation) (R; dynamic R) |
+| `LOAN_PORTFOLIO` | Portfolio loan type | [is_guaarantee](api-reference.md#is-guaarantee) (R) |
+| `GL_JOURNAL_LINES` | Posted journal amounts and NUMBERPACK | [apply_court_decision](api-reference.md#apply-court-decision) (R/U) |
+| `GL_ACCOUNT_SUB_BALANCE` | Resolve reserve/expense original-account mapping | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `LOAN_ACC_TYPE_MAPPING` | Normalize movement group | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `LOAN_STOP_RATIO_INFO` | Interest-stop intervals | [apply_court_decision](api-reference.md#apply-court-decision) (I/D) |
+| `SS_KRD2204_2_LOG` | Plan/account operation detail | [apply_court_decision](api-reference.md#apply-court-decision) (I) |
+| `LOAN_OPERATION_DESC` | Configured plan-control gate | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `SP_ACCOUNT_PR` | Counter account resolution | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `SP_URUN_PR` | Product type | [collect_payment](api-reference.md#collect-payment) (R) |
+| `KRD_GUARANTEE_MAIN` | Collateral subtype and valuation | [collect_payment](api-reference.md#collect-payment) (R) |
+| `KRD_GUARANTEE_RELATIONS` | Document/collateral link | [collect_payment](api-reference.md#collect-payment) (R) |
+| `CARDS_ALL` | Open card account exclusions | [collect_payment](api-reference.md#collect-payment) (R) |
+| `LOAN_PAYMENT_PLAN` | Next open scheduled date | [collect_payment](api-reference.md#collect-payment) (R) |
+| `DUAL` | Oracle one-row source | [apply_court_decision](api-reference.md#apply-court-decision) (R) |
+| `IBS.CREDIT_CONTRACT` | Legacy credit contract | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `IBS.OBJECT_ACCOUNT` | Legacy object/account relationship and category | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `IBS.ACCOUNT` | Legacy account identifier | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `IBS.CREDIT_SETTLEMENT_LINK` | Legacy credit/deposit link | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `IBS.DEPOSIT_CONTRACT` | Legacy payer contract | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `IBS.ACCOUNT_CATEGORY_TYPE` | Legacy account-category match | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
+| `DWMAIN.DARHDOC_DBT@DW2_USERS` | Remote historical accounting movements | [get_pymt_info_from_ibs](api-reference.md#get-pymt-info-from-ibs) (R); [has_payment](api-reference.md#has-payment) (R) |
 
-## Key logical joins
+## Logical associations
 
 ```mermaid
-erDiagram
-  KRD_TEKLIF_DETAY ||--o{ LOAN_CATEGORY : doc_no
-  KRD_TEKLIF_DETAY ||--o{ LOAN_OPERATION_HISTORY : doc_no
-  KRD_TEKLIF_DETAY ||--o{ LOAN_COURT_DECISION_ACCOUNTING_INFO : doc_no
-  LOAN_COURT_DECISION_LIST ||--o{ LOAN_COURT_DECISION_ACCOUNTING_INFO : transaction_context
+flowchart LR
+  U["Decision list / input batch"] -->|"CONTRACT_NO / MUKAVELE_NO"| L["Loan contract"]
+  L -->|"SENED_NO / DOC_NO"| C["Loan category"]
+  L --> H["Loan operation history"]
+  L --> S["Interest stop intervals"]
+  L --> A["Loan accounts / facility"]
+  U -->|"Processing FID"| J["Posted journal lines"]
+  J --> K["KRD2204 detail log"]
+  L --> W["Closure / collection worklists"]
+  I["IBS and DWMAIN"] -.-> H
+  F["Independent accounting staging"] -->|"DOC_NO lookup"| L
 ```
 
-**Important:** these are conceptual associations inferred from the processing workflow. They are **not verified PK/FK relationships or cardinalities**. In particular, court decisions resolve the loan via contract number and may record generated transaction identifiers.
+These associations describe source-visible lookup keys and flows, not physical cardinalities or PK/FK constraints. The accounting staging helpers have no active direct call from the court-decision procedure.
 
-## Verification boundaries
+## Key mutation and recovery boundaries
 
-- Physical constraints, indexes and synonym targets require database DDL/metadata checks.
-- Configured SQL (`PARAM_QUERY`) and dynamic dispatch mean that a static table list cannot capture every possible runtime object.
-- Posting via `LOAN_API` can affect further accounting/history objects not directly listed here.
+| Area | Active behavior |
+|---|---|
+| Category history | [set_new_category](api-reference.md#set-new-category) closes open rows and inserts; [set_charge_off_status](api-reference.md#set-charge-off-status) updates category 702 even when ended rows match |
+| Court decision | [apply_court_decision](api-reference.md#apply-court-decision) snapshots category for open loans, conditionally posts, replaces interest-stop rows, writes detail log and process status; journal/history and plan mutations are also delegated |
+| Collection | [collect_payment](api-reference.md#collect-payment) clears global candidate workspace, commits transfer tracking before posting and later links returned FID |
+| Closure | [do_close_operation](api-reference.md#do-close-operation) commits PREP deletion, then prepares; RUN consumes worklist without closing marker; [do_close_loans_ex](api-reference.md#do-close-loans-ex) marks CLOSE_DATE |
+| Accounting detail | [inst_accounting_data](api-reference.md#inst-accounting-data) inserts and commits; [fill_acc_tab](api-reference.md#fill-acc-tab) reads by FID, requiring unique linked contract |
+
+## Target schema verification
+
+```sql
+SELECT owner, object_name, object_type, status
+FROM all_objects
+WHERE owner = :schema_name
+  AND object_name IN ('LOAN_CATEGORY', 'LOAN_COURT_DECISION_LIST',
+    'LOAN_COURT_DECISION_ACCOUNTING_INFO', 'LOAN_EOD_AUTO_CLOSE',
+    'LOAN_PAYMENT_COLLECTION_INFO', 'LOAN_PAYMENT_COLLECT_TEMP_LIST',
+    'LOAN_STOP_RATIO_INFO', 'SS_KRD2204_2_LOG')
+ORDER BY object_name, object_type;
+```
+
+Inspect ALL_TAB_COLUMNS, ALL_CONSTRAINTS, ALL_CONS_COLUMNS, ALL_TRIGGERS and temporary-table scope. Check remote database links, dynamic query shapes, transaction isolation and account join uniqueness separately. No target database metadata or DML was executed.
 
 [← Back to Overview](README.md)

@@ -9,18 +9,18 @@
 | Package | `GAIA.LOAN_CATEGORY_API` |
 | Source | Supplied package specification and body |
 | Public methods | **14: 11 procedures, 3 functions** |
-| Implementation | Approximately 9,840 lines, including internal routines |
-| Documentation status | Initial source-backed structure; detailed method review in progress |
+| Implementation | 9,837 Body lines; one active private helper |
+| Documentation status | 14/14 public methods documented; 39 parameters; static structure/source inventory checked; runtime verification pending |
 
 ## Documentation
 
 | Page | Scope |
 |---|---|
-| [Workflows](workflows.md) | Primary category, court-decision and closure processing paths |
-| [Data Model](data-model.md) | Principal source-visible objects and logical relationships |
-| [Dependencies](dependencies.md) | Banking packages, transaction services and IBS data integration |
-| [API Reference](api-reference.md) | All public routines, grouped by business responsibility |
-| [Error Handling](error-handling.md) | Key validation and processing outcomes |
+| [Workflows](workflows.md) | Eleven source-observed business workflow diagrams |
+| [Data Model](data-model.md) | 38 named source-visible objects and logical associations |
+| [Dependencies](dependencies.md) | 14 qualified components and shared package interfaces |
+| [API Reference](api-reference.md) | All 14 public methods; 40 court-decision business-rule sections |
+| [Error Handling](error-handling.md) | 14-method error register, transaction boundaries and runtime test matrix |
 
 ## Functional areas
 
@@ -28,7 +28,7 @@
 |---|---|---:|---|
 | **Category orchestration and classification** | Runs configured category jobs and maintains loan category states | 3 | [View](api-reference.md#domain-category-orchestration-and-classification) |
 | **Court decisions and accounting** | Applies court decisions and constructs related accounting entries | 3 | [View](api-reference.md#domain-court-decisions-and-accounting) |
-| **Charge-off and loan closure** | Executes configured loan closure flows | 2 | [View](api-reference.md#domain-charge-off-and-loan-closure) |
+| **Charge-off and loan closure** | Prepares and executes configured loan closure flows | 2 | [View](api-reference.md#domain-charge-off-and-loan-closure) |
 | **Payment collection and legacy IBS** | Collects payments and checks historical IBS payment information | 4 | [View](api-reference.md#domain-payment-collection-and-legacy-ibs) |
 | **Overdraft and portfolio lookup** | Checks guarantee loan type and requests overdraft closure | 2 | [View](api-reference.md#domain-overdraft-and-portfolio-lookup) |
 
@@ -44,12 +44,15 @@ flowchart LR
   C --> P[Payments and IBS history]
   C --> L[Loan and overdraft closure]
   J --> S[LOAN_API shared journal services]
+  J --> T[LOAN_TRANCHE_API plan operations]
   P --> I[(IBS / DWMAIN history)]
   K --> D[(Loan and category tables)]
   L --> D
 ```
 
-For detailed conditions and data updates, refer to the evolving [API Reference](api-reference.md).
+The API Reference distinguishes active code from commented alternatives. Static documentation is not proof of Oracle compilation, runtime behavior or accounting correctness. Dynamic configuration, database links and physical table definitions remain external verification items.
+
+For detailed conditions and data updates, refer to the completed [API Reference](api-reference.md).
 
 ---
 
