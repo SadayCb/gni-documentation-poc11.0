@@ -358,7 +358,82 @@ procedure fill_acc_tab(p_tx_fid in number, p_acc_tab out loan_api.g_entries_list
 
 **Description**
 
-Uses configured auto-closure parameters and candidate records in `LOAN_EOD_AUTO_CLOSE` to find loans eligible for closure. Inputs can restrict rule, document, branch range and execution mode. It reads loan and account balances, checks the rule-dependent conditions, builds required accounting entries and invokes shared loan-closing services. Eligibility and posting depend on the selected configured rule.
+Prepares a rule-driven automatic loan-closure worklist or executes previously prepared candidates. The public mode selector controls two mutually exclusive branches; it is not a single call that always performs preparation and execution together.
+
+##### 1. Initialize operation context
+
+Resolve the AUTO_CLOSE caller, the passive-account counter through GLBL_HESAP.GET_ACCOUNT_PR('COUNTER_FOR_PASSIVE_ACC') and the current logical date through GLBL.GETSYSDATE during declaration initialization. These dependencies are evaluated even for PREP or an invalid mode. The separate package-level L_DATE is used later for contract closure.
+
+Use inclusive branch bounds NVL(P_MIN_ID,1) and NVL(P_MAX_ID,999999), and optional document/rule equality to NVL.
+
+##### 2. Dispatch the processing mode
+
+| UPPER(P_RUN_TYPE) | Active path |
+|---|---|
+| PREP | Prepare candidates |
+| ALL (default) | Prepare candidates only |
+| RUN | Process prepared candidates |
+| NULL or other | Raise application error -20001 |
+
+The first IF accepts PREP and ALL. The subsequent ELSIF accepts RUN and ALL, but ALL cannot reach it. No independent second execution step follows the preparation branch. To run both paths, the caller must invoke the appropriate separate modes. The message for an invalid mode mentions PREP/RUN, although ALL is accepted by the first branch.
+
+##### 3. PREP: check overdraft account consistency and clear worklist
+
+Select OV contracts with KDATE IS NULL joined to their MAIN accounts having non-NULL ACC_CLOSED_DATE, within the document and branch scope. For each inconsistency invoke R with PREP context and the document.
+
+Delete same-logical-date LOAN_EOD_AUTO_CLOSE rows when their document belongs to a KRD_TEKLIF_DETAY row in the requested document/branch scope. The deletion does not filter CLOSE_PARAM_CODE or CLOSE_DATE. COMMIT immediately, before building replacements.
+
+##### 4. PREP: evaluate configured closure rules
+
+Select LOAN_EOD_AUTO_CLOSE_PARAMETERS rows with VALID = Y and optional PARAM_CODE equality. There is no rule ordering. Construct dynamic PL/SQL with binds for processing date, numeric parameter code and document, embedding the numeric branch bounds and stored PARAM_QUERY into the text.
+
+Insert positional rows into LOAN_EOD_AUTO_CLOSE from KRD_TEKLIF_DETAY. Require KR_STATUS in B/C, branch scope, optional document and membership in the configured PARAM_QUERY. Exclude an already listed document on the same date regardless of rule code. No independent KDATE IS NULL predicate is present in this dynamic selection.
+
+Capture document, branch, customer, main and limit accounts, loan type, currency, contract KDATE and parameter code. Derive the stored limit amount from the scalar CS_ACCOUNT query keyed by customer and LIMIT_HESAP_NO:
+
+`LIM_AMOUNT = NVL(CREDIT,0) + NVL(DAILY_CREDIT,0) - NVL(DEBIT,0) - NVL(DAILY_DEBIT,0)`
+
+Missing scalar account row yields NULL; multiple matching rows can fail the insertion. No branch predicate is present in that scalar query. The configured query determines further business eligibility; no assumption about its actual contents is made.
+
+If two rules qualify the same document, an earlier insertion may suppress a later one because deduplication is document/date based and no ORDER BY defines priority. The inner dynamic exception invokes R with the parameter code. Invoke P(L_SQL) after execution; utility behavior is external. No explicit COMMIT after the insertion loop: the earlier deletion is already committed, but the new worklist is not explicitly committed here.
+
+##### 5. RUN: select existing worklist entries
+
+Read same-date LOAN_EOD_AUTO_CLOSE rows by optional CLOSE_PARAM_CODE, document and branch range. The cursor does not require CLOSE_DATE IS NULL, recheck the current loan status, re-evaluate PARAM_QUERY or recompute the stored limit amount. There is no processed-row marker or explicit ordering in this query.
+
+Allocate a FID per candidate and clear the journal collection. The older KRD2204 staging/validation/execution block is commented out and does not run.
+
+##### 6. RUN: close the limit accounting balance
+
+If ABS(stored LIM_AMOUNT) > 0, construct one journal record with equal debit and credit amounts:
+
+| Side | Branch / account role | Amount |
+|---|---|---|
+| Debit | Candidate branch, customer and stored limit subaccount | ABS(LIM_AMOUNT) |
+| Credit | Candidate branch, configured passive counter, subaccount 9000 + currency ID | ABS(LIM_AMOUNT) |
+
+Both local-currency amount fields and segmentation fields are NULL; description is CLOSE LIMIT. The direction is fixed regardless of the sign of LIM_AMOUNT. When entries exist, delegate POST/EOD to [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry), then record I-mode AUTO_CLOSE loan history with the same FID and captured logical date.
+
+Update KRD_TEKLIF_DETAY.LIMIT_DECREASED_AMOUNT = NVL(existing,0) + stored LIM_AMOUNT for the document. This uses the signed amount, not ABS. For example, a stored limit amount of -50 produces a journal amount of 50 on each side and decreases the metadata value by 50. This is a hypothetical demonstration of the literal formulas, not a validated accounting scenario.
+
+The limit block catches exceptions and invokes R with Lim context. Zero or NULL limit amounts skip the journal/history and metadata update.
+
+##### 7. RUN: account and contract closure
+
+When the worklist's stored CLOSE_DATE is NULL:
+- Call LOAN_API.CHANGE_ACCOUNT_STATUS(document,C).
+- Update KRD_TEKLIF_DETAY.KDATE to the package-level L_DATE (not the locally refreshed L_SYSDATE).
+- For stored loan type OV, invoke LOAN_API.CREATE_OVERDRAFTS with the customer and explicit CLOSE_LOAN mode.
+
+The account-closing call and KDATE update also apply to OV candidates before overdraft reconciliation. This wrapper does not directly update LOAN_STATUS.
+
+Then recheck the OV/MAIN account inconsistency for the selected document and invoke R with RUN context if found. There is no explicit plan control or collateral release in this procedure, and no update marking the worklist candidate closed. Repeated RUN on an unchanged worklist can re-enter the limit and closure paths; actual delegate safeguards require separate verification.
+
+##### 8. Transaction and failure boundaries
+
+The candidate exception invokes R with branch/customer/main-account context and SQLERRM; a COMMIT follows the candidate block on normal continuation. There is no explicit ROLLBACK. PREP commits the scoped deletion independently of subsequent rule evaluation. Prior committed candidates or delegated effects may survive later failures. No runtime validation of configured queries, journal posting or account closure is claimed.
+
+**Source reference:** current LOAN_CATEGORY_API Body lines 9093–9332; Specification lines 12–16.
 
 **Signature**
 
@@ -370,15 +445,15 @@ procedure do_close_operation(p_param_code in varchar2 default null, p_doc_no in 
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_param_code` | IN | Configured rule/parameter code; NULL selects all applicable rules. |
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
-| `p_min_id` | IN | Lower branch/range boundary. |
-| `p_max_id` | IN | Upper branch/range boundary. |
-| `p_run_type` | IN | Controls the auto-close run scope (default ALL). |
+| `p_param_code` | IN | Optional rule filter for preparation and same-date worklist execution; does not scope PREP deletion |
+| `p_doc_no` | IN | Optional loan-document selector for preparation, deletion and RUN |
+| `p_min_id` | IN | Inclusive lower branch bound; NULL becomes 1 |
+| `p_max_id` | IN | Inclusive upper branch bound; NULL becomes 999999 |
+| `p_run_type` | IN | Case-normalized PREP/ALL prepares only; RUN executes; explicit NULL or unsupported value raises -20001 |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** KRD_TEKLIF_DETAY, CS_ACCOUNT, LOAN_EOD_AUTO_CLOSE, LOAN_EOD_AUTO_CLOSE_PARAMETERS, GLBL, GLBL_HESAP, TRN_BROKER, LOAN_API, configured PARAM_QUERY, R and P; [change_account_status](../loan-api/api-reference.md#change-account-status), [create_overdrafts](../loan-api/api-reference.md#create-overdrafts). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Invalid mode raises -20001. Account/contract closure mismatch, configured insertion errors and candidate failures invoke R; no explicit local rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-charge-off-and-loan-closure)
 
@@ -389,7 +464,60 @@ procedure do_close_operation(p_param_code in varchar2 default null, p_doc_no in 
 
 **Description**
 
-Processes the extended auto-close candidates using `LOAN_EOD_AUTO_CLOSE_PARAMETERS` and `LOAN_EOD_AUTO_CLOSE`, optionally for one loan. It checks loan attributes and collateral relationships (including `KRD_SCOR_TEMINAT_ALAKA_C`) before preparing closure entries and invoking shared loan operations. This is an additional closure path, not a simple alias of `do_close_operation`.
+Prepares and executes an alternative automatic loan-closure flow using configured SQL and the same closure worklist. Its dynamic-query contract, counter-account selection, overdraft behavior and worklist finalization differ from DO_CLOSE_OPERATION.
+
+##### 1. Initialize and build worklist
+
+Resolve AUTO_CLOSE caller, configured active-account counter through GLBL_HESAP.GET_ACCOUNT_PR('COUNTER_FOR_ACTIVE_ACC'), and local GLBL.GETSYSDATE. Iterate every VALID = Y rule from LOAN_EOD_AUTO_CLOSE_PARAMETERS, without a rule selector or ORDER BY.
+
+Construct a dynamic block by concatenating INSERT INTO LOAN_EOD_AUTO_CLOSE with the stored PARAM_QUERY. If P_DOC_NO is non-NULL, append an exact document predicate using the supplied value concatenated directly into the SQL text. The code does not quote the document or bind it separately. It assumes a syntactically compatible query exposing alias D and document value suitable for the appended expression. Non-numeric/textual values can require quoting or cause parse errors; do not infer a validated document format.
+
+Execute with two positional IN binds, the local logical date and rule code. The configured fragment here must supply the INSERT's query shape and compatible bind positions. Unlike DO_CLOSE_OPERATION, this wrapper does not build the fixed SELECT list, apply a separate branch/status predicate, explicitly delete existing candidates, deduplicate by document/date, or wrap the dynamic call with its own rule-error handler. Such conditions may be present in configuration but are not established by this Body.
+
+##### 2. Select eligible worklist records
+
+Read LOAN_EOD_AUTO_CLOSE for the captured date, CLOSE_DATE IS NULL and optional exact document equality to NVL. The cursor can include preexisting same-date candidates. It does not repeat rule validity, rule code or branch scope. No ORDER BY or explicit lock appears.
+
+Clear the journal collection per candidate. For nonzero absolute stored LIM_AMOUNT, construct a debit against the customer's stored limit account and a credit against the configured active counter in the candidate branch, with counter subaccount 9000 + CUR_ID. Both amounts are ABS(LIM_AMOUNT); local-currency and segmentation fields are NULL, description CLOSE LIMIT. Allocate the operation FID only when the collection contains entries.
+
+Delegate POST/EOD and create I-mode AUTO_CLOSE history on the local logical date. Update the contract's LIMIT_DECREASED_AMOUNT by adding the signed stored LIM_AMOUNT to NVL(existing,0). Zero/NULL limit skips these operations. The inner handler invokes R with Lim context.
+
+##### 3. Execute account closure by loan type
+
+| Stored loan type | Active closure branch |
+|---|---|
+| OV | Call LOAN_API.CREATE_OVERDRAFTS with customer only |
+| Other, including NULL | Call CHANGE_ACCOUNT_STATUS(document,C), then set contract KDATE = package L_DATE |
+
+The one-argument overdraft call uses the shared public default P_OPER_TYPE = CREATE_OVERDRAFT (as documented in [LOAN_API.create_overdrafts](../loan-api/api-reference.md#create-overdrafts)). This is not the explicit CLOSE_LOAN call used in [do_close_operation](#do-close-operation). The shared default mode includes existing-overdraft reconciliation and a creation path; actual outcomes depend on the shared service. In the OV branch this wrapper does not independently call CHANGE_ACCOUNT_STATUS or update KDATE.
+
+The collateral-release call and KRD_SCOR_TEMINAT_ALAKA_C closure UPDATE are commented out. They are not active eligibility checks or mutations in this procedure.
+
+##### 4. Mark worklist completion
+
+UPDATE LOAN_EOD_AUTO_CLOSE by candidate FID, setting CLOSE_DATE = TRN_DATE from the target row. This is a worklist completion marker, not an independent verification of account or contract closure. No affected-row check or final plan/account consistency control follows it.
+
+Example: a successfully processed same-date candidate with TRN_DATE 10 December receives CLOSE_DATE 10 December and is excluded by a subsequent CLOSE_DATE IS NULL cursor, assuming no newly inserted candidate replaces it. The rule insertion stage itself has no explicit duplicate prevention.
+
+##### 5. Compare the two closure interfaces
+
+| Feature | DO_CLOSE_OPERATION | DO_CLOSE_LOANS_EX |
+|---|---|---|
+| Execution control | PREP/ALL or RUN | Preparation followed by processing |
+| Counter setting | COUNTER_FOR_PASSIVE_ACC | COUNTER_FOR_ACTIVE_ACC |
+| Explicit worklist cleanup | PREP, committed | None |
+| RUN requires open worklist row | No | Yes |
+| OV delegate mode | Explicit CLOSE_LOAN | Default CREATE_OVERDRAFT |
+| Worklist close marker | No explicit update | Set by FID |
+| OV/MAIN consistency query | PREP and RUN | Not present |
+
+##### 6. Transaction and exception boundary
+
+The per-candidate WHEN OTHERS invokes R with branch/customer/main-account and SQLERRM. COMMIT follows each candidate block on normal continuation. There is no explicit ROLLBACK or independent COMMIT immediately after dynamic preparation; an empty execution cursor does not reach the candidate commit. A prior candidate's commit and external delegated commits are not undone by later failure.
+
+Configuration fragments, counter accounts, delegated behavior and actual accounting/closure results require Oracle verification. The implementation is not treated as a simple alias of DO_CLOSE_OPERATION.
+
+**Source reference:** current Body lines 9334–9458; Specification line 10.
 
 **Signature**
 
@@ -401,11 +529,11 @@ procedure do_close_loans_ex(p_doc_no in varchar2 default null);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
+| `p_doc_no` | IN | Optional document selector; concatenated without binding/quoting into preparation SQL and used in execution cursor |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_EOD_AUTO_CLOSE_PARAMETERS, LOAN_EOD_AUTO_CLOSE, KRD_TEKLIF_DETAY, GLBL, GLBL_HESAP, TRN_BROKER, LOAN_API, configured PARAM_QUERY, R; [do_close_operation](#do-close-operation). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Dynamic preparation failures propagate; limit and candidate errors invoke R; no explicit local rollback. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-charge-off-and-loan-closure)
 
@@ -421,7 +549,114 @@ procedure do_close_loans_ex(p_doc_no in varchar2 default null);
 
 **Description**
 
-Builds payment-collection candidates from `LOAN_PAYMENT_COLLECT_TEMP_LIST`, loan schedules and loan/customer account data, optionally filtered by document and customer. It checks collection exceptions, guarantee relationships, account balances and applicable product/payment rules. For eligible amounts it prepares debit/credit posting entries and records collection processing through the relevant banking routines and tracking tables. An eligible loan does not necessarily produce a collection if no usable payer balance is available.
+Collects available funds from eligible customer current accounts into a loan's designated payment account when the overdue balance exceeds the selected payment-account balance. It is a funding-transfer process; this routine does not itself execute the subsequent loan repayment allocation or create loan-operation history.
+
+##### 1. Initialize and reset collection workspace
+
+Resolve COLLECT_PAYMENT caller and capture GLBL.GETSYSDATE. Delete all LOAN_PAYMENT_COLLECTION_INFO rows with NULL OPER_TX_FID and COMMIT. Delete all LOAN_PAYMENT_COLLECT_TEMP_LIST rows and COMMIT separately. These deletions do not honor the supplied document/customer selectors. Their scope and concurrent-session safety depend on the physical table definitions and transaction model.
+
+##### 2. Select active loan candidates
+
+Join KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS and CS_ACCOUNT by document and facility customer/payment subaccount. Require:
+- Facility document/customer equal to optional P_DOC_NO/P_CUST_NO using NVL equality.
+- Customer not equal to the hardcoded bank-customer exclusion.
+- KDATE IS NULL.
+- Matching SP_URUN_PR product of type KRD without a valid LOAN_CATEGORY_EXCEPTION_LIST product exclusion.
+- No KRD_GUARANTEE_RELATIONS link to a KRD_GUARANTEE_MAIN record of subtype C1.
+- Nonzero absolute sum of the ten selected normal/NPL overdue and penalty balance buckets.
+
+The ten buckets are OVD_MAIN_AMOUNT, OVD_INT_AMOUNT, OVD_CALC_INT_AMOUNT, PEN_MAIN_AMOUNT, PEN_INT_AMOUNT and their five NPL equivalents, each NVL-normalized. The sum is signed; it excludes ordinary principal/interest, transit balances and legal-expense accounts. The payment-account join does not independently restrict branch, currency or closure status.
+
+Capture the loan currency rate from GLBL_CCY.GET_CUR_RATE, facility payment account/branch, facility start date, and MIN(PLAN_DATE) of standard LOAN_PAYMENT_PLAN rows on/after LOAN_ACCOUNTS.L_DATE with NVL(IS_CLOSED,N) = N. The MAIN account-type filter is commented out; tranche plan tables are not queried by this accessor.
+
+##### 3. Attach collateral value and qualify the deficit
+
+LEFT JOIN non-C1 guarantee records by document. Compute each collateral value as MARKET_PRICE multiplied by the market-currency rate. Aggregate by loan/customer/branch/payment coordinates, currency/rate and dates. Sum the signed overdue buckets, collateral values, and payment-account net balance (credit plus daily credit less debit and daily debit). Multiple collateral matches can repeat the loan/account values before aggregation; there is no preaggregation of the collateral relation by document in the source.
+
+Exclude any document already present in LOAN_PAYMENT_COLLECTION_INFO for the current logical date. Insert candidates where ACC_BALANCE + OVD_AMOUNT < 0. The insertion query orders by start date, next payment date, signed overdue amount, and descending collateral value; the later processing cursor does not specify ORDER BY, so insertion ordering is not a guaranteed processing priority. COMMIT the prepared list.
+
+##### 4. Initialize requested transfer per candidate
+
+Read every row of LOAN_PAYMENT_COLLECT_TEMP_LIST. Clear the journal collection, reset the output FID to NULL, set remaining requested amount R = ABS(OVD_AMOUNT) and preserve that initial value for tracking. The existing payment-account balance is used in candidate qualification but is not subtracted from R. For example, signed overdue -100 and payment balance +30 qualify because their sum is -70, while the requested transfer starts at 100, not 70.
+
+The local converted overdue amount is initialized but not used in the active comparison logic. No immediate repayment posting is performed at this stage.
+
+##### 5. Select customer funding accounts
+
+Select CS_ACCOUNT rows with ACCOUNT_NO equal to the candidate customer, UPPER(ACC_TYPE) = CURRENT, positive net credit balance including daily movements, open account, and a subaccount different from the candidate payment account. Exclude original-account substring values EH and 85 at positions 8–9, and require INSTR(ACCOUNT_FEATURE,'NB') = 0. Ordinary SQL NULL semantics can exclude rows with missing feature/original-account values.
+
+Exclude subaccounts used as the payment account for any active contract of that customer, and subaccounts linked to an open CARDS_ALL record through ACCOUNT_NO or ACCOUNT_SUB_25. The active contract and card exclusions do not require matching branch.
+
+Sort candidates by currency priority:
+
+| Priority | Funding currency |
+|---:|---|
+| 0 | Same as loan currency |
+| 1 | Currency ID 1 |
+| 2 | Currency ID 2 |
+| 3 | Currency ID 21 |
+| 4 | Currency ID 17 |
+| 5 | Currency ID 4 |
+| 6 | Other |
+
+No secondary ordering is specified within one priority. This ordering does not imply that all selected currencies are usable in the later transfer branch.
+
+##### 6. Check same-day usage and remaining funding amount
+
+For each funding account, count LOAN_PAYMENT_COLLECTION_INFO rows matching its branch/customer/subaccount as PYMT_ACC and the current date. Continue only if this count is zero. Fetch its currency rate and SUM(WITHDRAW_AMNT) from tracking rows on the same date/customer where CURRENT_ACC equals that funding subaccount (no branch restriction in the sum).
+
+Define available funding A = account net amount - NVL(previous logged withdrawals,0). Continue only for A > 0 inside the amount-comparison branches. The earlier count and withdrawal sum use different tracking columns (PYMT_ACC versus CURRENT_ACC).
+
+##### 7. Currency and minimum-amount gate
+
+| Loan currency | Funding currency | Gate |
+|---|---|---|
+| 1 | 1 | No explicit 0.1 minimum at this gate |
+| 1 | Other | R >= 0.1 |
+| Other | 1 or same loan currency | R >= 0.1 |
+| Other | Different non-1 currency | Not processed |
+
+The gate is distinct from the later two-decimal truncation requirement. No independent validation of nonzero/positive FX rates is present.
+
+##### 8. Determine debit/credit amounts
+
+Let rL be loan currency rate and rF funding currency rate. Compare R × rL with A × rF. Currency ID 1 is treated as the local-currency case in the amount formulas.
+
+| Condition | Debit from funding account | Credit to loan payment account |
+|---|---|---|
+| R × rL > A × rF | A | A × rF for local loan; A / rL for local funding and foreign loan; A × rF / rL when both foreign; otherwise A |
+| R × rL < A × rF | R / rF for local loan and foreign funding; R × rL for foreign loan and local funding; R × rL / rF when both foreign; otherwise R | R |
+| R × rL = A × rF | No transfer branch | No transfer branch |
+
+The strict comparisons omit an equality branch. For accepted amounts require TRUNC(debit,2) > 0 and TRUNC(credit,2) > 0. Store journal debit and credit rounded to four decimals, leaving both local-currency amount fields and segmentation fields NULL. Debit the funding account coordinates, credit the candidate customer's facility payment account, and use the collection transfer description on both sides.
+
+Illustration: with local currency, R = 100 and A = 60, the first branch creates a transfer of 60 and leaves remaining request 40. With A = 150, the second branch creates a transfer of 100 and exits the funding loop. With A = 100 and equal rates, neither branch creates an entry. These are source-arithmetic examples, not executed banking tests.
+
+##### 9. Track withdrawals and update remainder
+
+Each accepted journal record is appended to the collection. Before journal posting, INSERT a LOAN_PAYMENT_COLLECTION_INFO row storing processing date, loan/customer/branch, initial overdue request, currencies, payment/funding accounts and next payment date, with OPER_TX_FID NULL. COMMIT each such row.
+
+The recorded withdrawal amount differs by branch:
+- When funding is insufficient, log A (funding-currency amount) and reduce R to (R × rL - A × rF) / rL.
+- When funding exceeds the request, log R (loan-currency amount), then EXIT the funding-account loop; no explicit R reset follows.
+
+The second logged amount can differ from the actual funding-currency debit when exchange conversion is involved. Subsequent availability calculation subtracts logged withdrawals from funding-account balances without a new unit conversion. These are observed assignments, not confirmed live accounting errors.
+
+For permitted currency/remaining-amount combinations, update the candidate OP_STATUS to OK by customer/document and COMMIT after amount comparison, even if no entry was created due to equality or the truncation gate. A successful full-coverage branch exits before reaching this status update. Consequently OK is not proof of a posted transfer, and a posted transfer does not necessarily imply that this status was set.
+
+##### 10. Post the accumulated journal
+
+If the collection is nonempty, call [LOAN_API.do_journal_entry](../loan-api/api-reference.md#do-journal-entry) with the COLLECT_PAYMENT caller, POST, EOD Y and initially NULL L_OUT_TX. The shared IN OUT FID identifies the posting. The local exception converts a posting failure into -20001 with SQLERRM and customer context.
+
+After the call, UPDATE all current-date tracking rows for the document with NULL OPER_TX_FID to the returned FID. The method does not independently validate the returned identifier, invoke repayment allocation, change the loan payment plan, create loan history or mark the worklist as posted in this final block.
+
+##### 11. Transaction and recovery boundary
+
+Explicit commits occur after both cleanup steps, candidate insertion, each accepted withdrawal log insertion and each reachable OK status update. The final FID-link UPDATE has no explicit COMMIT immediately afterward or at procedure exit. Subsequent commits or caller/delegate behavior determine its persistence.
+
+No outer per-loan rollback/continue handler exists. Posting failure can occur after committed tracking rows have been created; a later invocation deletes NULL-FID rows as part of its global cleanup. This does not establish automatic reversal of journal effects or safe concurrent execution. Validate table isolation, FX units, exact-equality behavior, aggregate cardinality and actual posting on controlled Oracle fixtures before changing production logic.
+
+**Source reference:** current Body lines 8656–9091; Specification lines 18–19.
 
 **Signature**
 
@@ -433,12 +668,12 @@ procedure collect_payment(p_doc_no in varchar2 default null, p_cust_no in number
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
-| `p_cust_no` | IN | Customer number to filter collection or close overdraft loans. |
+| `p_doc_no` | IN | Optional loan-document selector for candidate preparation; global cleanup is not scoped by it |
+| `p_cust_no` | IN | Optional facility customer selector for candidate preparation; global cleanup is not scoped by it |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** LOAN_PAYMENT_COLLECTION_INFO, LOAN_PAYMENT_COLLECT_TEMP_LIST, KRD_TEKLIF_DETAY, LOAN_ACCOUNTS, KRD_TESIS, CS_ACCOUNT, LOAN_PAYMENT_PLAN, SP_URUN_PR, LOAN_CATEGORY_EXCEPTION_LIST, KRD_GUARANTEE_RELATIONS, KRD_GUARANTEE_MAIN, CARDS_ALL, GLBL, GLBL_CCY, LOAN_API, R. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Tracking-sum query errors invoke R with current-account context; posting failures raise -20001 with customer context. Other errors propagate; no outer rollback handler. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-collection-and-legacy-ibs)
 
