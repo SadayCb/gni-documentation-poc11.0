@@ -449,7 +449,41 @@ procedure collect_payment(p_doc_no in varchar2 default null, p_cust_no in number
 
 **Description**
 
-Calls `IBS.GET_CRD_PERC_ACCOUNTING_SUM` for the specified credit account and period from `p_begin_date` to the package's migration cutoff. Returns a PL/SQL Boolean according to whether the amount is nonzero. Because its result is `BOOLEAN`, callers must use PL/SQL rather than ordinary SQL projection.
+Checks whether the legacy IBS accounting-sum service returns a nonzero amount for a specified credit-side account and date interval. It returns a Boolean, not a payment amount or a contract-level settlement status.
+
+##### 1. Delegate the historical accounting query
+
+Call IBS.GET_CRD_PERC_ACCOUNTING_SUM with the following named arguments:
+
+| Delegated argument | Value |
+|---|---|
+| P_DEBIT_ACCOUNT | NULL |
+| P_CREDIT_ACCOUNT | P_ACC |
+| P_BEGIN_DATE | P_BEGIN_DATE |
+| P_END_DATE | Package-level L_MIG_DATE (8 November 2025) |
+
+The package does not independently query the history tables in this method. NULL debit selector semantics, account matching, transaction classification and exact inclusivity of the delegated end date are determined by the IBS routine, whose implementation was not supplied. Do not infer an exclusive end-date predicate from the other methods.
+
+##### 2. Interpret the returned amount
+
+Apply NVL(L_AMOUNT,0) != 0. Both positive and negative nonzero results return TRUE. Zero and NULL return FALSE. This is a nonzero net-result test, not a positive-payment check or a count of historical transactions. A sum of offsetting movements can therefore return FALSE if the delegate returns zero.
+
+| Hypothetical IBS return | Result |
+|---:|---|
+| 125 | TRUE |
+| -25 | TRUE |
+| 0 | FALSE |
+| NULL | FALSE |
+
+The examples illustrate the local Boolean decision; they do not assert how IBS produces those values.
+
+##### 3. Input and execution boundaries
+
+Pass the supplied account and start date unchanged, without checking NULL values, date order or whether the start precedes migration. No explicit DML, COMMIT, ROLLBACK or local exception handler. Delegated errors propagate. Use the PL/SQL BOOLEAN return in an appropriate PL/SQL caller; SQL compatibility depends on the Oracle version and interface.
+
+Compare [has_payment](#has-payment), which checks a strictly positive aggregate over a different contract-level query, and [get_pymt_info_from_ibs](#get-pymt-info-from-ibs), which returns four classified amounts.
+
+**Source reference:** current LOAN_CATEGORY_API Body lines 3–4 and 9521–9534; Specification line 28.
 
 **Signature**
 
@@ -461,12 +495,14 @@ function is_payed(p_acc in number, p_begin_date in date) return boolean;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_acc` | IN | IBS account identifier checked for payment. |
-| `p_begin_date` | IN | Beginning of the IBS payment lookup interval. |
+| `p_acc` | IN | Account selector forwarded unchanged as P_CREDIT_ACCOUNT to the IBS sum routine |
+| `p_begin_date` | IN | Beginning date forwarded unchanged; end date is the package migration cutoff |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** BOOLEAN: TRUE for any nonzero returned amount; FALSE for zero or NULL.
 
-**Errors:** [Verified conditions](error-handling.md).
+**Dependencies:** IBS.GET_CRD_PERC_ACCOUNTING_SUM; package-level L_MIG_DATE. See [Dependency register](dependencies.md).
+
+**Errors:** No local validation or handler; delegated failures propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-collection-and-legacy-ibs)
 
@@ -477,7 +513,66 @@ function is_payed(p_acc in number, p_begin_date in date) return boolean;
 
 **Description**
 
-Reads legacy IBS / DWMAIN accounting transactions for the contract from `p_start_date`, classifies relevant movements into principal, interest, penalty and legal-expense components, and returns four aggregated amounts through OUT parameters. Contract/account and historical-transaction mapping influence which entries are included.
+Aggregates legacy IBS/DWMAIN accounting movements into four payment components: principal, interest, penalty and legal expenses. It is a read-only historical accessor used by court-decision processing, not a current loan-balance or GNI payment query.
+
+##### 1. Resolve the linked credit and settlement accounts
+
+The inner query uses INNER JOIN throughout:
+
+| Object | Join condition / role |
+|---|---|
+| IBS.CREDIT_CONTRACT CC | Source credit contract |
+| IBS.OBJECT_ACCOUNT OA | OA.OBJECT_ID = CC.ID |
+| IBS.ACCOUNT AC | AC.ID = OA.ACCOUNT_ID; identifies credit-side account number |
+| IBS.CREDIT_SETTLEMENT_LINK SL | SL.OBJECT_ID = CC.ID and SL.TYPE_LINK = 0 |
+| IBS.DEPOSIT_CONTRACT DC | DC.ID = SL.SETTLEMENT_ID; identifies linked payer contract |
+| DWMAIN.DARHDOC_DBT@DW2_USERS DA | DA.T_ACCOUNT_PAYER = DC.CONTRACT_NUMBER and DA.T_ACCOUNT_RECEIVER = AC.ACCOUNT_NUMBER |
+| IBS.ACCOUNT_CATEGORY_TYPE ACT | ACT.ID = OA.CATEGORY_ID |
+
+Only rows satisfying every join are included. The account-category-type join verifies that a matching category row exists; classification itself uses OA.CATEGORY_ID. The source includes a comment about a database-link change on 16 December 2025; the active link is DW2_USERS.
+
+The query has no DISTINCT, transaction-ID deduplication or reversal-state filter. Multiple matching links or mappings can multiply accounting rows; actual cardinality must be checked against deployed data and constraints.
+
+##### 2. Contract and historical date scope
+
+Use CC.CONTRACT_NUMBER = NVL(P_CONT_NO,CC.CONTRACT_NUMBER). A non-NULL input restricts the query to that exact contract. NULL permits all qualifying non-NULL contract numbers; it is not a missing-input error.
+
+Select DA.T_DATE_CARRY >= P_START_DATE and DA.T_DATE_CARRY < L_MIG_DATE. The lower bound is inclusive; the package migration cutoff is 8 November 2025 at midnight and is exclusive. There is no TRUNC on the transaction date or additional upper date bound. A NULL start date or start at/after the cutoff yields no matching rows under ordinary SQL date semantics.
+
+##### 3. Classification by IBS account category
+
+The DECODE expression maps the object-account category IDs exactly as follows:
+
+| Output component | IBS CATEGORY_ID values |
+|---|---|
+| MAIN | 1101, 1103, 1104 |
+| INT | 1105, 1107, 1124 |
+| PEN | 1110, 1112 |
+| LEGAL | 1115, 1116 |
+
+Other category IDs produce NULL EXP_TYPE because the DECODE has no explicit default. These rows are not filtered out by the WHERE clause if they satisfy the joins; they contribute zero to each outer CASE expression.
+
+##### 4. Calculate four independent totals
+
+For each component X use SUM(CASE EXP_TYPE WHEN X THEN T_SUM ELSE 0 END), returning the result directly into the corresponding OUT parameter. The method uses the signed T_SUM value, without ABS, currency conversion, rounding or per-row NVL in the matching branch. No total is clamped to zero.
+
+The aggregate is over the entire selected row set, not grouped by contract, account or currency. An empty result set gives NULL for all four SUM expressions. If rows exist but none belongs to a particular component, its aggregate is zero. A matching row with NULL T_SUM contributes NULL to that component; SUM ignores NULL values, so the exact output depends on other rows.
+
+Example: suppose the selected history has category 1101 amount 100, category 1103 amount -10, category 1105 amount 20, category 1110 amount 5 and category 1116 amount 3. The four outputs are MAIN 90, INT 20, PEN 5 and LEGAL 3. An additional qualifying unmapped category contributes zero to each total. These are hypothetical rows, not executed database results.
+
+##### 5. Caller and migration relationship
+
+The ED branch of [apply_court_decision](#apply-court-decision) calls this method with the court decision date and combines the returned legacy components with selected GNI LOAN_OPERATION_HISTORY payments, normalizing NULLs at that caller. The accessor itself neither combines GNI movements nor checks whether the court debt is fully paid. The downstream caller determines conversion and deduction rules.
+
+Unlike [has_payment](#has-payment), which sums all joined history regardless of the above classification, this procedure reports only the four mapped components.
+
+##### 6. Exceptions and transaction boundary
+
+The nested WHEN OTHERS catches query failures and invokes RAISE_APPLICATION_ERROR(-20001) with a message identifying the contract. The original SQLERRM is not explicitly included. A no-row aggregate is not NO_DATA_FOUND and is not converted into an application error by this block.
+
+No explicit DML, COMMIT or ROLLBACK. Availability of IBS objects, DW2_USERS, grants, mapping cardinality and actual historical totals requires target-environment verification.
+
+**Source reference:** current Body lines 3–4, 260–265 and 9536–9617; Specification lines 30–35.
 
 **Signature**
 
@@ -489,16 +584,16 @@ procedure get_pymt_info_from_ibs(p_cont_no in varchar2, p_start_date in date, p_
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_cont_no` | IN | Legacy credit contract number. |
-| `p_start_date` | IN | Effective category date or historical payment search start date, depending on the routine. |
-| `p_main_amnt` | OUT | OUT: total principal payments found in IBS. |
-| `p_int_amnt` | OUT | OUT: total interest payments found in IBS. |
-| `p_pen_amnt` | OUT | OUT: total penalty payments found in IBS. |
-| `p_legal_amnt` | OUT | OUT: total legal-expense payments found in IBS. |
+| `p_cont_no` | IN | Optional legacy contract number; NULL aggregates all qualifying non-NULL contract numbers |
+| `p_start_date` | IN | Inclusive historical carrying-date lower bound; package migration cutoff is exclusive |
+| `p_main_amnt` | OUT | OUT signed sum of mapped principal movements; may be NULL |
+| `p_int_amnt` | OUT | OUT signed sum of mapped interest movements; may be NULL |
+| `p_pen_amnt` | OUT | OUT signed sum of mapped penalty movements; may be NULL |
+| `p_legal_amnt` | OUT | OUT signed sum of mapped legal-expense movements; may be NULL |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** IBS.CREDIT_CONTRACT, IBS.OBJECT_ACCOUNT, IBS.ACCOUNT, IBS.CREDIT_SETTLEMENT_LINK, IBS.DEPOSIT_CONTRACT, IBS.ACCOUNT_CATEGORY_TYPE, DWMAIN.DARHDOC_DBT@DW2_USERS; package L_MIG_DATE. See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** Caught query errors are replaced by application error -20001 identifying the contract. Empty aggregates return NULL, not an error. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-collection-and-legacy-ibs)
 
@@ -509,7 +604,42 @@ procedure get_pymt_info_from_ibs(p_cont_no in varchar2, p_start_date in date, p_
 
 **Description**
 
-Aggregates qualifying legacy IBS/DWMAIN payment history for the supplied contract over a lookback window beginning 36 months before the package's logical processing date. Returns a character indicator (`Y` when matching paid amount is found, otherwise `N`), rather than an amount.
+Returns a character indicator of whether the signed aggregate of qualifying legacy accounting movements is strictly positive within a package-date-derived historical window. It does not determine whether any individual payment occurred, nor does it read current GNI payment history.
+
+##### 1. Establish the historical window
+
+The package initializes L_DATE from GLBL.GETSYSDATE when its state is instantiated, and L_MIG_DATE to 8 November 2025. The function declares L_BDATE as TO_DATE(ADD_MONTHS(L_DATE,-36),'dd.mm.yyyy').
+
+ADD_MONTHS returns a DATE, so passing it to TO_DATE entails an implicit DATE-to-character conversion before applying the supplied format. The resulting interpretation depends on session NLS settings and may fail or differ from the intended date; the code does not simply use ADD_MONTHS directly. The window is relative to the stored package date, not a fresh per-call GLBL.GETSYSDATE and not 36 months before migration.
+
+Assuming the conversion produces the intended date and L_DATE is 10 December 2026, the lower bound is 10 December 2023. The actual upper bound remains the exclusive 8 November 2025 migration cutoff, rather than the current processing date.
+
+##### 2. Select matching legacy movements
+
+Use the same INNER JOIN chain as [get_pymt_info_from_ibs](#get-pymt-info-from-ibs): credit contract, object account, account, TYPE_LINK = 0 credit settlement link, linked deposit contract, remote DWMAIN accounting history through DW2_USERS and account-category type.
+
+Match the payer to the deposit contract number and receiver to the account number. Apply optional contract equality to NVL(P_CONT_NO,CC.CONTRACT_NUMBER), inclusive T_DATE_CARRY >= L_BDATE and exclusive T_DATE_CARRY < L_MIG_DATE.
+
+NULL contract input broadens the query to qualifying non-NULL contract numbers. There is no DISTINCT, explicit reversal-state test or restriction to the ten category IDs used by the four-component accessor. Any category with the required join can contribute. If the derived lower bound reaches or exceeds the cutoff, the date window is empty.
+
+##### 3. Aggregate and determine the indicator
+
+Calculate L_TOTAL = SUM(NVL(T_SUM,0)) over the selected rows. Initialize L_FINAL to N; assign Y only when L_TOTAL > 0.
+
+| Aggregate | Returned indicator |
+|---:|---|
+| Positive | Y |
+| Zero | N |
+| Negative | N |
+| NULL (empty row set) | N |
+
+For example, joined movements +100 and -100 give a zero sum and return N even though individual nonzero transactions exist. An unmapped category with a positive movement may contribute to Y here without contributing to the classified outputs of GET_PYMT_INFO_FROM_IBS. These are conditional arithmetic examples.
+
+##### 4. Return and exception handling
+
+Return the literal Y or N through VARCHAR2. No direct DML, COMMIT, ROLLBACK or local exception handler. Declaration-time date conversion errors, remote database-link errors and other SQL failures can propagate; they are not converted into N. Actual transaction eligibility and join multiplicity depend on deployed data.
+
+**Source reference:** current Body lines 3–4 and 9729–9760; Specification line 39.
 
 **Signature**
 
@@ -521,11 +651,13 @@ function has_payment(p_cont_no in varchar2) return varchar2;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_cont_no` | IN | Legacy credit contract number. |
+| `p_cont_no` | IN | Optional exact legacy contract number; NULL combines qualifying non-NULL contract numbers |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** VARCHAR2: Y only for a strictly positive aggregate; N for zero, negative or NULL.
 
-**Errors:** [Verified conditions](error-handling.md).
+**Dependencies:** IBS.CREDIT_CONTRACT, IBS.OBJECT_ACCOUNT, IBS.ACCOUNT, IBS.CREDIT_SETTLEMENT_LINK, IBS.DEPOSIT_CONTRACT, IBS.ACCOUNT_CATEGORY_TYPE, DWMAIN.DARHDOC_DBT@DW2_USERS; package L_DATE and L_MIG_DATE. See [Dependency register](dependencies.md).
+
+**Errors:** No local handler; implicit date-conversion, SQL and remote-link errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-payment-collection-and-legacy-ibs)
 
@@ -541,7 +673,27 @@ function has_payment(p_cont_no in varchar2) return varchar2;
 
 **Description**
 
-Rejects a null customer number with an application error; otherwise delegates the customer's overdraft-loan closing action to `GAIA.LOAN_API.CREATE_OVERDRAFTS` using `p_oper_type => 'CLOSE_LOAN'`. It does not directly implement the overdraft account update.
+Requests the shared overdraft-account service to process the specified customer in CLOSE_LOAN mode. It is a narrow validation/delegation wrapper, not a direct implementation of account restoration or loan closure.
+
+##### 1. Validate the customer selector
+
+If P_CUST_NO IS NULL, invoke RAISE_APPLICATION_ERROR(-20001,'Musteri nomresi bos ola bilmez'). The message indicates that the customer number cannot be empty. No additional positive-number, customer-existence or overdraft-eligibility validation is performed locally.
+
+##### 2. Delegate the operation
+
+For any non-NULL customer number, call GAIA.LOAN_API.CREATE_OVERDRAFTS with P_CUSTOMER = P_CUST_NO and P_OPER_TYPE = CLOSE_LOAN. All other delegated arguments use their declared defaults. This wrapper does not inspect a returned status or select a specific loan/document.
+
+See [LOAN_API.create_overdrafts](../loan-api/api-reference.md#create-overdrafts) for its separately documented selection, reconciliation, card linkage and transaction behavior. CLOSE_LOAN selects that service's reconciliation path; it does not establish that every overdraft belonging to the customer is closed by this call.
+
+##### 3. Inactive historical implementation
+
+The Body also contains a commented-out CHANGE_OVERDRAFT_ACC_STATUS procedure (lines 9619–9718) and its declaration is commented out in the Specification. Its OPEN/CLOSE account updates are not part of the current executable implementation of CHANGE_OV_STATUS and are not counted as an active public/private method.
+
+##### 4. Transaction ownership
+
+No direct DML, journal call, COMMIT, ROLLBACK or local exception handler in the wrapper. Shared CREATE_OVERDRAFTS has its own conditional commit behavior; do not assume that a caller rollback can undo every delegated effect. Actual eligibility and successful processing require the shared service and target data. A non-NULL customer identifier by itself does not guarantee an affected loan.
+
+**Source reference:** current Body lines 9619–9727 (active wrapper 9719–9727); Specification lines 37–38.
 
 **Signature**
 
@@ -553,11 +705,11 @@ procedure change_ov_status(p_cust_no in number);
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_cust_no` | IN | Customer number to filter collection or close overdraft loans. |
+| `p_cust_no` | IN | Required non-NULL customer identifier forwarded to LOAN_API.CREATE_OVERDRAFTS in CLOSE_LOAN mode |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Dependencies:** [GAIA.LOAN_API.create_overdrafts](../loan-api/api-reference.md#create-overdrafts). See [Dependency register](dependencies.md).
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** NULL customer invokes -20001; delegated errors propagate without local handling. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-overdraft-and-portfolio-lookup)
 
@@ -568,7 +720,28 @@ procedure change_ov_status(p_cust_no in number);
 
 **Description**
 
-Queries `LOAN_PORTFOLIO` by loan document number and maps `LOAN_TYPE = 'QN'` to `1`; all other matched types return `0`. The function uses a single-row lookup, so an absent or non-unique matching row follows the corresponding Oracle exception behavior.
+Classifies a uniquely matching loan-portfolio row according to the literal loan type QN. The original public spelling IS_GUAARANTEE is preserved.
+
+##### 1. Identify the loan
+
+Query LOAN_PORTFOLIO using DOC_NO = P_DOC_NO. SELECT INTO requires exactly one matching row. No additional filter for active loan, customer, product, maturity, balance or collateral state is present. NULL document input is not a wildcard.
+
+##### 2. Interpret the loan type
+
+| LOAN_TYPE of the matched row | Result |
+|---|---:|
+| QN | 1 |
+| Any other value, including NULL | 0 |
+
+The function does not inspect the underlying guarantee agreement, collateral relations or external guarantee records. Its numeric result is solely the portfolio-type classification.
+
+##### 3. Lookup and transaction boundaries
+
+An absent row raises NO_DATA_FOUND; multiple matching rows raise TOO_MANY_ROWS, even if all project the same number. No local exception handler, DML, COMMIT or ROLLBACK. The result 0 therefore means a matched non-QN row, not necessarily a missing loan.
+
+For example, a single matched QN row returns 1; a single KR row returns 0. No physical view definition or Oracle runtime verification was supplied.
+
+**Source reference:** current Body lines 9460–9473; Specification line 9.
 
 **Signature**
 
@@ -580,12 +753,14 @@ function is_guaarantee(p_doc_no in varchar2) return number;
 
 | Parameter | Mode | Meaning |
 |---|---|---|
-| `p_doc_no` | IN | Loan document number; optionally narrows processing when defaulted to NULL. |
+| `p_doc_no` | IN | Exact loan document identifier; requires one matching LOAN_PORTFOLIO row |
 
-**Dependencies:** [Dependency register](dependencies.md).
+**Returns:** NUMBER: 1 for matched QN type, 0 for all other matched types.
+
+**Dependencies:** LOAN_PORTFOLIO. See [Dependency register](dependencies.md).
 
 
-**Errors:** [Verified conditions](error-handling.md).
+**Errors:** NO_DATA_FOUND, TOO_MANY_ROWS and other query errors propagate. See [Error Handling](error-handling.md).
 
 [↑ API Index](#api-index) · [↑ Functional area](#domain-overdraft-and-portfolio-lookup)
 
